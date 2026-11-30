@@ -11,7 +11,19 @@ OYG_MOD_APPS=1
 #    trail).
 # Details, verification history and findings: docs/FINDINGS.md (F41)
 
-APPS_DIR=${APPS_DIR:-/var/preferences/com.webos.applicationManager/blockedSystemAppList}
+APPS_DIR_STOCK=/var/preferences/com.webos.applicationManager/blockedSystemAppList
+APPS_DIR=${APPS_DIR:-$APPS_DIR_STOCK}
+APPS_KEY=blocked_system_applist
+# webOS 4's app manager reads only blockedAppList/<REGION>.json, key
+# blocked_applist: its binary never mentions blockedSystemAppList. Anything
+# else (webOS 10, no sam to look at, or APPS_DIR set by hand) keeps the
+# list above.
+APPS_SAM=${APPS_SAM:-/usr/sbin/sam}
+if [ "$APPS_DIR" = "$APPS_DIR_STOCK" ] && [ -f "$APPS_SAM" ] && ! grep -q blockedSystemAppList "$APPS_SAM" 2>/dev/null \
+    && grep -q blockedAppList "$APPS_SAM" 2>/dev/null; then
+    APPS_DIR=${APPS_DIR%/*}/blockedAppList
+    APPS_KEY=blocked_applist
+fi
 APPS_BACKUP_DIR=${APPS_BACKUP_DIR:-"$OYG_BACKUP"}
 
 # Curated app IDs grouped by category. Each group is a comment-only
@@ -83,9 +95,9 @@ _mod_apps_glob_files() {
 #   Pick the region file to operate on:
 #     1. If the directory already contains any *.json, use the first
 #        one in glob order (deterministic, the existing one wins).
-#     2. Otherwise pick a placeholder name based on a derived region
-#        from the env (OYG_APPS_REGION), falling back to "ESP" if
-#        unset.
+#     2. Otherwise name it after the region: OYG_APPS_REGION, else the
+#        TV's country (smartServiceCountryCode3, e.g. USA — the name LG's
+#        own list has), else "ESP".
 #   Echoes the absolute file path. Only reads: harden creates the
 #   directory when it is missing.
 _mod_apps_pick_file() {
@@ -94,7 +106,19 @@ _mod_apps_pick_file() {
         printf '%s\n' "$existing"
         return 0
     fi
-    printf '%s/%s.json\n' "$APPS_DIR" "${OYG_APPS_REGION:-ESP}"
+    if [ -n "${OYG_APPS_REGION:-}" ]; then
+        region=$OYG_APPS_REGION     # set by hand: used as given
+    else
+        region=$(oyg_luna luna://com.webos.settingsservice/getSystemSettings \
+            '{"category":"option","keys":["smartServiceCountryCode3"]}' \
+            | oyg_jget settings.smartServiceCountryCode3)
+        # Only a country code from the TV names the file (null, junk: ESP).
+        case $region in
+            [A-Z][A-Z][A-Z]) ;;
+            *) region=ESP ;;
+        esac
+    fi
+    printf '%s/%s.json\n' "$APPS_DIR" "$region"
 }
 
 # _mod_apps_region_from_path <path>
@@ -122,9 +146,9 @@ _mod_apps_region_from_path() {
 _mod_apps_extract_existing_ids() {
     f=$1
     [ -r "$f" ] || return 0
-    awk '
+    awk -v key="\"$APPS_KEY\"" '
         {
-            kn = index($0, "\"blocked_system_applist\"")
+            kn = index($0, key)
             if (kn == 0) next
             rest = substr($0, kn)
             lb = index(rest, "[")
@@ -204,7 +228,7 @@ _mod_apps_write_json() {
     tmp=$(mktemp 2>/dev/null) || return 1
     {
         printf '{'
-        printf '"blocked_system_applist":['
+        printf '"%s":[' "$APPS_KEY"
         first=1
         while IFS= read -r id; do
             [ -z "$id" ] && continue
@@ -259,7 +283,7 @@ mod_apps_harden() {
         state_put "apps.dir_created" "$APPS_DIR"
     fi
     region=$(_mod_apps_region_from_path "$target")
-    backup="$APPS_BACKUP_DIR/blockedSystemAppList.${region}.json"
+    backup="$APPS_BACKUP_DIR/${APPS_DIR##*/}.${region}.json"
 
     state_put "apps.path"   "$target"
     state_put "apps.region" "$region"
@@ -400,7 +424,7 @@ mod_apps_restore() {
     fi
     if [ -z "$backup" ]; then
         region=$(_mod_apps_region_from_path "$target")
-        backup="$APPS_BACKUP_DIR/blockedSystemAppList.${region}.json"
+        backup="$APPS_BACKUP_DIR/${APPS_DIR##*/}.${region}.json"
     fi
 
     rc=0
