@@ -33,10 +33,12 @@ on_wake() {
         # Wait (<=60 s) for the link; probe the upstream directly, never the
         # default path (resolv.conf may point at the dead sink).
         n=0
+        link=0
         while [ "$n" -lt 30 ]; do
             if ip route show default 2>/dev/null | grep -q '^default' \
                 && { [ -z "$up" ] || ! have nslookup \
                     || nslookup -timeout=2 www.youtube.com "$up" >/dev/null 2>&1; }; then
+                link=1
                 break
             fi
             sleep 2 2>/dev/null || sleep 1
@@ -44,6 +46,14 @@ on_wake() {
         done
         # Retry once after 45 s if the first start failed (link came up late).
         i=0
+        # Link still down and the resolver process alive: leave the override as
+        # it is. dns.sh start checks a real lookup and reverts the override when
+        # that fails, which would turn blocking off until the next wake or boot.
+        rpid=$(cat "$OYG_ROOT/dns.pid" 2>/dev/null || true)
+        if [ "$link" = 0 ] && [ -n "$rpid" ] && kill -0 "$rpid" 2>/dev/null; then
+            warn "watch-wake: no upstream DNS after 60 s and the resolver is running — override left as it is" >>"$OYG_ROOT/wake.log" 2>&1
+            i=2
+        fi
         while [ "$i" -lt 2 ]; do
             if sh "$OYG_HERE/dns.sh" start </dev/null >>"$OYG_ROOT/wake.log" 2>&1; then
                 break
