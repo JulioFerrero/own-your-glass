@@ -30,19 +30,20 @@ on_wake() {
     if [ "$(state_get network.dns_resolver 2>/dev/null)" = "1" ] \
         || [ "$(state_get dns.applied 2>/dev/null)" = "1" ]; then
         up=$(state_get dns.upstream 2>/dev/null || true)
-        # Wait (<=60 s) for the link; probe the upstream directly, never the
-        # default path (resolv.conf may point at the dead sink).
-        n=0
+        # Wait (about 60 s) for the link; probe the upstream directly, never the
+        # default path (resolv.conf may point at the dead sink). BusyBox 1.24
+        # (webOS 3 and 4) rejects nslookup options, hence the second call.
+        t0=$(date +%s)
         link=0
-        while [ "$n" -lt 30 ]; do
+        while [ $(($(date +%s) - t0)) -lt 60 ]; do
             if ip route show default 2>/dev/null | grep -q '^default' \
                 && { [ -z "$up" ] || ! have nslookup \
-                    || nslookup -timeout=2 www.youtube.com "$up" >/dev/null 2>&1; }; then
+                    || nslookup -timeout=2 www.youtube.com "$up" >/dev/null 2>&1 \
+                    || nslookup www.youtube.com "$up" >/dev/null 2>&1; }; then
                 link=1
                 break
             fi
             sleep 2 2>/dev/null || sleep 1
-            n=$((n + 1))
         done
         # Retry once after 45 s if the first start failed (link came up late).
         i=0

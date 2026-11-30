@@ -105,7 +105,7 @@ Prefer the command line? [Install (on the TV)](#install-on-the-tv) below covers 
 - **DejaVuln autoroot:** <https://github.com/throwaway96/dejavuln-autoroot> — webOS 3.5+. Other common chains: `faultmanager`, `GetMeNow`.
 - **Research / kernel work:** <https://openlgtv.github.io>.
 
-**Before you start**, uninstall LG's **Developer Mode** app if it is present. It conflicts with the rooting chain, and its functionality is replaced by Homebrew Channel once you are rooted.
+**Before you start**, check whether your rooting chain needs LG's **Developer Mode** app. With the chains above it conflicts with rooting and Homebrew Channel replaces it, so uninstall it if it is present. On some newer firmware (reported on webOS 11, see [#14](https://github.com/JulioFerrero/own-your-glass/issues/14)) Homebrew Channel is installed into `/media/developer`, a mount that exists only while the Developer Mode app is installed and signed in. There, removing the app deletes Homebrew Channel and root at the next reboot, so keep it.
 
 **After rooting**, Homebrew Channel is installed automatically. In Homebrew Channel → Settings, **enable the SSH server**. **Leave Telnet off** — `telnetd` ships as an unauthenticated root shell on the LAN, and the [`policy` module](docs/DOCUMENTATION.md#consent--update-blocker-neutralisation-the-policy-module) maintains the flag that keeps it off.
 
@@ -116,7 +116,7 @@ ssh root@<tv-ip>                       # default password: alpine
 ssh-copy-id -i ~/.ssh/id_ed25519.pub root@<tv-ip>
 ```
 
-The key lands at `/home/root/.ssh/authorized_keys` on the TV. Once that file exists, Homebrew Channel stops provisioning the `alpine` default password on subsequent boots, so do this immediately.
+The key lands at `/home/root/.ssh/authorized_keys` on the TV. Once that file exists, Homebrew Channel stops provisioning the `alpine` default password on subsequent boots, so do this immediately. Some chains never set a password and are key-only from the start; there the key is already in place and this step does not apply.
 
 **Never flash the kernel, rootfs, or TVService.** See <https://rootmy.tv/warning>. `oyg` never writes a system partition; it only changes file modes on writable paths, bind-mounts, `ip route` entries, and service state.
 
