@@ -31,8 +31,8 @@ on the device and netfilter is absent — so it uses Python's stdlib
 already gives you root.
 
 ```sh
-ssh lgtv 'sh /var/lib/own-your-glass/sniff.sh --seconds 30'
-ssh lgtv 'sh /var/lib/own-your-glass/sniff.sh --pcap /tmp/tv.pcap --seconds 60'
+ssh root@<tv-ip> 'sh /var/lib/own-your-glass/scripts/sniff.sh --seconds 30'
+ssh root@<tv-ip> 'sh /var/lib/own-your-glass/scripts/sniff.sh --pcap /tmp/tv.pcap --seconds 60'
 scp lgtv:/tmp/tv.pcap .   # then open in Wireshark
 ```
 
@@ -866,9 +866,9 @@ The `policy` module:
    temp file then `mv` — never edit in place. A JSON sanity check
    (first non-whitespace byte = `{`, last = `}`) guards against a
    pathological sed that would otherwise leave a malformed file.
-   If the sanity check fails, the module restores from backup and
-   exits non-zero; the on-disk file is then bit-for-bit the
-   original.
+   The check runs on the temp file: if it fails, the temp file is
+   discarded and the module exits non-zero, so the on-disk file is
+   never touched.
 3. Records `before`, `after`, and `flipped` counts in the state
    file so `status` can report what was changed on the last run.
 4. Default behaviour: **decline ALL** `accepted:true` entries. This
@@ -1021,6 +1021,13 @@ own-your-glass/
 dot** — the directory is executed at boot by `run-parts`, which
 ignores dotfiles. The hook re-invokes hardening on every boot, but
 defers gracefully if the network is not yet up.
+
+The hook, the app's Apply and the DNS watchdog run without the flags a
+harden was given, so these are saved in `state` when set:
+`OYG_TOS_IDS`, `OYG_POLICY_KEEP`, `OYG_LAUNCHER_KEEP`,
+`OYG_LAUNCHER_TRIM`, `OYG_LOG_INTERVAL` and `OYG_DNS_FALLBACK`. Unset,
+the saved value applies; set to `""`, it goes back to the default.
+`restore` forgets them.
 
 At boot the hook:
 

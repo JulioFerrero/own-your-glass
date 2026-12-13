@@ -91,23 +91,31 @@ fi
 
 # The lists below are read from the installed modules, so they cannot drift.
 header DEBLOAT "Debloat"
+debloat_spec() {
+    sed -n "/^$1='/,/^'/p" "$OYG_ROOT/modules/debloat.sh" 2>/dev/null
+}
+# cmd: entries (familycare) are left out: only the module's argv scan finds them.
+debloat_procs() {
+    debloat_spec DEBLOAT_UNITS_SPEC | grep '|' | cut -d'|' -f3
+    debloat_spec DEBLOAT_BINARIES_SPEC | awk -F'|' '/^\// {
+        p = $2; if (p == "") { p = $1; sub(/.*\//, "", p) }
+        if (p !~ /^cmd:/) print p }'
+}
 nb=0; nt=0
-for b in $(sed -n "/^DEBLOAT_BINARIES_SPEC='/,/^'/p" "$OYG_ROOT/modules/debloat.sh" 2>/dev/null \
-           | grep '^/' | cut -d'|' -f1); do
+for b in $(debloat_spec DEBLOAT_BINARIES_SPEC | grep '^/' | cut -d'|' -f1); do
     [ -e "$b" ] || continue
     nt=$((nt + 1))
     oyg_mounted "$b" && nb=$((nb + 1))
 done
 printf 'DEBLOAT|%s|%s of %s neutralised binaries bound\n' "$([ "$nb" -ge "$nt" ] && echo OK || echo WARN)" "$nb" "$nt"
 alive=""
-for p in mycar buddyconnector alwaysready ai-inference-manager avahi-daemon ruleengine wowplay uploadd \
-         dmost rdxd ninfod service-logger amazon-alexa-adapter performer nlpmanager sportsalarm; do
+for p in $(debloat_procs); do
     [ -n "$(oyg_pids_named "$p")" ] && alive="$alive $p"
 done
 [ -z "$alive" ] \
     && printf 'DEBLOAT|OK|0 unwanted services running\n' \
     || printf 'DEBLOAT|WARN|still running:%s\n' "$alive"
-spec=$(sed -n "/^DEBLOAT_APPS_SPEC='/,/^'/p" "$OYG_ROOT/modules/debloat.sh" 2>/dev/null | grep '|')
+spec=$(debloat_spec DEBLOAT_APPS_SPEC | grep '|')
 if [ -n "$spec" ]; then
     fg=$(oyg_luna luna://com.webos.applicationManager/getForegroundAppInfo '{}' | oyg_jget appId)
     running=$(oyg_luna luna://com.webos.applicationManager/running '{}' | oyg_jlist running id)

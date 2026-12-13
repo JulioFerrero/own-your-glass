@@ -103,3 +103,12 @@ test_capture_harden_leaves_a_symlink_alone() {
     assert_not_contains "$(calls)" "chattr"
     assert_contains "$out" "is a symlink"
 }
+
+# The boot hook runs harden with no options set (#16).
+test_the_log_interval_outlives_a_harden_without_it() {
+    as_root
+    load_lib
+    state_put logs.interval 30
+    load_module logs
+    assert_eq "$LOG_INTERVAL" "30"
+}

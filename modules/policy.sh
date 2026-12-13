@@ -44,7 +44,7 @@ POLICY_SSAP_LOCAL="$OYG_ROOT/ssg_https"
 POLICY_AD_COOKIE=${POLICY_AD_COOKIE:-/mnt/lg/cmn_data/admanager/cookie/ad_cookie}
 
 _policy_keep() {
-    case " ${OYG_POLICY_KEEP:-} " in *" $1 "*) return 0 ;; esac
+    case " $(oyg_option OYG_POLICY_KEEP policy.keep) " in *" $1 "*) return 0 ;; esac
     return 1
 }
 
@@ -56,7 +56,7 @@ _policy_split() {
     _s_val=${_s_val#*=}
 }
 
-# _policy_backup, _policy_rollback: <file> <backup> <log prefix>
+# _policy_backup <file> <backup> <log prefix>
 _policy_backup() {
     if [ -e "$2" ]; then
         ok "${3}backup already present at $2 (preserved)"
@@ -66,36 +66,30 @@ _policy_backup() {
     oyg_dry || ok "${3}backed up $1 to $2"
 }
 
-_policy_rollback() {
-    if cp -p "$2" "$1" 2>/dev/null; then
-        err "${3}rollback OK; rerun \`oyg harden --only policy\` to retry"
-    else
-        err "${3}rollback FAILED — restore $1 manually from $2"
-    fi
-}
-
-# _policy_rewrite <file> <backup> <sed args>...
+# _policy_rewrite <file> <backup> <check> <sed args>...
+# <check> <rewritten> <file> must pass before the rewrite replaces <file>;
+# returns 2 when it does not, and <file> is left as it was.
 _policy_rewrite() {
     _r_f=$1
     _r_bak=$2
-    shift 2
+    _r_check=$3
+    shift 3
     _r_tmp=$(mktemp 2>/dev/null) || return 1
     if ! sed "$@" "$_r_f" >"$_r_tmp" 2>/dev/null; then
         rm -f "$_r_tmp" 2>/dev/null
         return 1
     fi
+    if ! "$_r_check" "$_r_tmp" "$_r_f"; then
+        rm -f "$_r_tmp" 2>/dev/null
+        return 2
+    fi
     oyg_replace "$_r_f" "$_r_tmp" "$_r_bak" 2>/dev/null
 }
 
-# The consent ids to decline, empty for all: OYG_TOS_IDS when set (even empty),
-# else the list the last harden saved, as the boot hook runs without it (#16).
-# They go into sed patterns: letters, digits, . _ - only.
+# The consent ids to decline, empty for all. They go into sed patterns:
+# letters, digits, . _ - only.
 _policy_tos_ids() {
-    if [ "${OYG_TOS_IDS+set}" = set ]; then
-        _t_ids=$OYG_TOS_IDS
-    else
-        _t_ids=$(state_get "policy.eula.allow" 2>/dev/null)
-    fi
+    _t_ids=$(oyg_option OYG_TOS_IDS policy.eula.allow)
     _t_out=
     set -f
     for _t_id in $_t_ids; do
@@ -106,6 +100,11 @@ _policy_tos_ids() {
     done
     set +f
     printf '%s' "$_t_out"
+}
+
+# Ids go into sed and grep patterns, where a "." would match any character.
+_policy_id_re() {
+    printf '%s' "$1" | sed 's/\./\\./g'
 }
 
 # 0644, like the flags Homebrew Channel writes.
@@ -206,7 +205,7 @@ _policy_braced() {
         }' "$1" 2>/dev/null
 }
 
-# _policy_eula_harden <ids> — 1 stops the whole harden.
+# _policy_eula_harden <ids>
 _policy_eula_harden() {
     state_put "policy.eula.path" "$POLICY_EULA"
     if [ ! -e "$POLICY_EULA" ]; then
@@ -225,7 +224,8 @@ _policy_eula_harden() {
         ok "policy: allow-list active — declining only: $1"
         _e_sed=
         for _e_id in $1; do
-            _e_sed="$_e_sed -e s/\"id\":\"$_e_id\",\"accepted\":true/\"id\":\"$_e_id\",\"accepted\":false/g"
+            _e_re=$(_policy_id_re "$_e_id")
+            _e_sed="$_e_sed -e s/\"id\":\"$_e_re\",\"accepted\":true/\"id\":\"$_e_id\",\"accepted\":false/g"
         done
     else
         _e_sed=' -e s/"accepted":true/"accepted":false/g'
@@ -236,7 +236,7 @@ _policy_eula_harden() {
         if [ -n "$1" ]; then
             _e_n=0
             for _e_id in $1; do
-                _e_c=$(_policy_eula_count "\"id\":\"$_e_id\",\"accepted\":true")
+                _e_c=$(_policy_eula_count "\"id\":\"$(_policy_id_re "$_e_id")\",\"accepted\":true")
                 _e_n=$((_e_n + _e_c))
             done
             ok "policy: would decline $_e_n accepted entr(y/ies) among $1 (accepted in all: $_e_before)"
@@ -248,19 +248,20 @@ _policy_eula_harden() {
     fi
 
     # shellcheck disable=SC2086 # one word per sed argument
-    if ! _policy_rewrite "$POLICY_EULA" "$POLICY_EULA_BACKUP" $_e_sed; then
-        err "policy: sed rewrite failed"
-        return 1
-    fi
+    _policy_rewrite "$POLICY_EULA" "$POLICY_EULA_BACKUP" _policy_braced $_e_sed
+    case $? in
+        0) ;;
+        2)
+            warn "policy: the rewrite of $POLICY_EULA lost its outer { } — file left unchanged"
+            return 1 ;;
+        *)
+            err "policy: sed rewrite failed"
+            return 1 ;;
+    esac
     _e_after=$(_policy_eula_count '"accepted":true')
     _e_flipped=$((_e_before - _e_after))
     [ "$_e_flipped" -ge 0 ] || _e_flipped=0
     state_put "policy.eula.flipped" "$_e_flipped"
-    if ! _policy_braced "$POLICY_EULA"; then
-        warn "policy: $POLICY_EULA lost its outer { } after rewrite — restoring from backup $POLICY_EULA_BACKUP"
-        _policy_rollback "$POLICY_EULA" "$POLICY_EULA_BACKUP" "policy: "
-        return 1
-    fi
     ok "policy: rewrote $POLICY_EULA — flipped $_e_flipped entr(y/ies) (before=$_e_before after=$_e_after)"
 }
 
@@ -302,13 +303,13 @@ _policy_eula_status() {
     fi
     _e_bad=
     for _e_id in $_e_ids; do
-        grep -q "\"id\":\"$_e_id\",\"accepted\":true" "$POLICY_EULA" 2>/dev/null \
+        grep -q "\"id\":\"$(_policy_id_re "$_e_id")\",\"accepted\":true" "$POLICY_EULA" 2>/dev/null \
             && _e_bad="${_e_bad:+$_e_bad }$_e_id"
     done
     if [ -z "$_e_bad" ]; then
         print_status OK "policy/eula: allow-list $_e_ids all declined ($_e_last current=$_e_cur)"
     else
-        print_status FAIL "policy/eula: allow-list entries still accepted:$_e_bad (current=$_e_cur)"
+        print_status FAIL "policy/eula: allow-list entries still accepted: $_e_bad (current=$_e_cur)"
     fi
 }
 
@@ -341,6 +342,13 @@ _policy_sdx_count_a_for() {
         END { print c + 0 }'
 }
 
+# A rewrite must keep every entry: one lost or gained means sed matched
+# something it should not have.
+_policy_sdx_same_entries() {
+    _s_n=$(_policy_sdx_count_entries "$1")
+    [ "$_s_n" != 0 ] && [ "$_s_n" = "$(_policy_sdx_count_entries "$2")" ]
+}
+
 _policy_sdx_count_entries() {
     oyg_jflat <"$1" 2>/dev/null | awk -F'\t' '
         match($1, /^statusList\[[0-9]+\]/) { s[substr($1, 1, RLENGTH)] = 1 }
@@ -369,14 +377,14 @@ _policy_sdx_decline_all() {
         set --
         set -f
         for _d_id in $_d_ids; do
-            _d_id=$(printf '%s' "$_d_id" | sed 's/\./\\./g')
+            _d_id=$(_policy_id_re "$_d_id")
             _d_code="\"managementTypeCode\"[[:space:]]*:[[:space:]]*\"$_d_id\""
             set -- "$@" -e "s/\\($_d_code[^}]*$_d_st\\)\"A\"/\\1\"D\"/g" \
                 -e "s/\\($_d_st\\)\"A\"\\([^}]*$_d_code\\)/\\1\"D\"\\2/g"
         done
         set +f
     fi
-    _policy_rewrite "$_d_f" "$_d_bak" "$@"
+    _policy_rewrite "$_d_f" "$_d_bak" _policy_sdx_same_entries "$@"
 }
 
 # _policy_sdx_harden <store> <ids> — 1 when the store is not fully declined.
@@ -414,20 +422,20 @@ _policy_sdx_harden() {
         state_put "$_c_key.applied" "1"
         return 0
     fi
-    if ! _policy_sdx_decline_all "$1" "$_c_bak" "$2"; then
-        warn "${_c_log}rewrite failed (unexpected shape, or not writable)"
-        state_put "$_c_key.last.after" "$_c_before"
-        return 1
-    fi
+    _policy_sdx_decline_all "$1" "$_c_bak" "$2"
+    case $? in
+        0) ;;
+        2)
+            warn "${_c_log}the rewrite changed the number of entries — store left unchanged"
+            state_put "$_c_key.last.after" "$_c_before"
+            return 1 ;;
+        *)
+            warn "${_c_log}rewrite failed (unexpected shape, or not writable)"
+            state_put "$_c_key.last.after" "$_c_before"
+            return 1 ;;
+    esac
     _c_after=$(_policy_sdx_count_a_for "$1" "$2")
     state_put "$_c_key.last.after" "$_c_after"
-    _c_now=$(_policy_sdx_count_entries "$1")
-    _c_was=$(_policy_sdx_count_entries "$_c_bak")
-    if [ "$_c_now" != "$_c_was" ] || [ "$_c_now" = "0" ]; then
-        warn "${_c_log}entry-count sanity failed ($_c_now vs backup $_c_was) — restoring from backup"
-        _policy_rollback "$1" "$_c_bak" "$_c_log"
-        return 1
-    fi
     state_put "$_c_key.applied" "1"
     if [ "$_c_after" != "0" ]; then
         warn "${_c_log}still has $_c_after Accepted entries after rewrite (eula-service may have raced us)"
@@ -477,11 +485,11 @@ $_c_dump
 EOF
     _c_sum=$(trim "$_c_sum")
     if [ -n "$_c_bad" ]; then
-        print_status FAIL "policy/sdx.$_c_bn: still Accepted:$(trim "$_c_bad") ($_c_sum)"
+        print_status FAIL "policy/sdx.$_c_bn: still Accepted: $(trim "$_c_bad") ($_c_sum)"
     elif [ -n "$_c_kept" ]; then
-        print_status OK "policy/sdx.$_c_bn:$_c_sum (kept accepted, not in OYG_TOS_IDS: $(trim "$_c_kept"))"
+        print_status OK "policy/sdx.$_c_bn: $_c_sum (kept accepted, not in OYG_TOS_IDS: $(trim "$_c_kept"))"
     else
-        print_status OK "policy/sdx.$_c_bn:$_c_sum"
+        print_status OK "policy/sdx.$_c_bn: $_c_sum"
     fi
 }
 
@@ -662,6 +670,7 @@ _policy_ssap_restore() {
 
 _policy_ssap_status() {
     [ -f "$POLICY_SSAP_XINETD" ] || return 0
+    _policy_keep allowMobileDeviceAccess && return 0
     if oyg_mounted "$POLICY_SSAP_XINETD"; then
         print_status OK "policy/ssap: port 3001 localhost-only"
     else
@@ -701,10 +710,12 @@ mod_policy_harden() {
 
     tos_ids=$(_policy_tos_ids)
     state_put "policy.eula.allow" "$tos_ids"
+    oyg_option_save OYG_POLICY_KEEP policy.keep
 
     _policy_flag_harden "$POLICY_FLAG" flagfile update-blocker
     _policy_flag_harden "$POLICY_TELNET_FLAG" telnetflag telnet-disable
-    _policy_eula_harden "$tos_ids" || return 1
+    eula_fail=0
+    _policy_eula_harden "$tos_ids" || eula_fail=1
 
     sdx_fail=0
     sdx_names=
@@ -719,11 +730,12 @@ mod_policy_harden() {
     _policy_ssap_harden
     _policy_cookie_harden
 
-    # Still applied: status names each store, and the boot hook tries again.
+    # Still applied: status names what is left, and the boot hook tries again.
+    [ "$eula_fail" -eq 0 ] || err "policy: Job B failed on $POLICY_EULA — see errors above"
     [ "$sdx_fail" -eq 0 ] \
         || err "policy: $sdx_fail SDX store(s) failed to fully decline — see warnings above"
     state_put "policy.applied" "1"
-    return 0
+    return $eula_fail
 }
 
 mod_policy_restore() {
@@ -741,7 +753,7 @@ mod_policy_restore() {
         _policy_sdx_restore "$sdx_store" || rc=1
     done
     _policy_nag_restore || rc=1
-    for _p_key in applied flagfile telnetflag eula.path eula.backup eula.flipped eula.allow \
+    for _p_key in applied keep flagfile telnetflag eula.path eula.backup eula.flipped eula.allow \
         eula.last.before sdx.stores nag.path nag.backup nag.neutralised; do
         state_drop "policy.$_p_key"
     done

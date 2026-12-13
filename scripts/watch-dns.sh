@@ -30,9 +30,9 @@ probe_resolver() {
     oyg_sink_probe "$OYG_HERE/dnssink.js" "$DNS_BIND" "$DNS_PORT"
 }
 
-# Sets $pid. The cmdline check keeps a reused pid from passing for the sink.
+# Sets $pid.
 resolver_pid_ok() {
-    pid=$(oyg_live_pid "$STATE_PID") && grep -q dnssink "/proc/$pid/cmdline" 2>/dev/null
+    pid=$(oyg_pid_runs "$STATE_PID" dnssink)
 }
 
 # One awk per tick, the same test dns.sh ensure makes: running ensure and a
@@ -63,7 +63,7 @@ restart_resolver() {
             oyg_nap 0.5
         fi
     fi
-    "$OYG_HERE/dns.sh" start >/dev/null 2>&1
+    sh "$OYG_HERE/dns.sh" start >/dev/null 2>&1
     sleep 1
     probe_resolver
 }
@@ -96,7 +96,7 @@ main() {
         oyg_nap "$PROBE_INTERVAL"
         [ "$(state_get dns.applied 2>/dev/null)" = "1" ] || { fails=0; continue; }
 
-        override_ok || "$OYG_HERE/dns.sh" ensure >/dev/null 2>&1 \
+        override_ok || sh "$OYG_HERE/dns.sh" ensure >/dev/null 2>&1 \
             || warn "watch-dns: re-assert of the resolv.conf override failed"
 
         # A sink that is running is probed every PROBE_EVERY ticks; a missing
@@ -119,7 +119,7 @@ main() {
         warn "watch-dns: resolver not answering after $fails probes — attempting restart"
         if ! restart_with_retries; then
             err "watch-dns: resolver did not come back after $RESTART_TRIES tries — reverting the resolv.conf override"
-            "$OYG_HERE/dns.sh" revert >/dev/null 2>&1 \
+            sh "$OYG_HERE/dns.sh" revert >/dev/null 2>&1 \
                 || err "watch-dns: revert failed; investigate manually"
         fi
         fails=0

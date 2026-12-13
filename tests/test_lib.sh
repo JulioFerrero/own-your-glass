@@ -217,3 +217,64 @@ test_lists_clear_in_a_dry_run_does_nothing() {
     assert_eq "$(tree_state "$OYG_ROOT")" "$before" "the dry run changed a list"
     assert_eq "$out" ""
 }
+
+# A watcher can exit between the pid check and the read of its cmdline.
+test_watcher_check_is_quiet_when_the_cmdline_is_gone() {
+    load_lib
+    mkdir -p "$OYG_WATCHERS"
+    t_sleeper >"$OYG_WATCHERS/watch-x.pid"
+    out=$(oyg_watcher_alive "$OYG_ROOT/watch-x.sh" 2>&1)
+    assert_eq "$out" ""
+}
+
+# The same for every cmdline read: with the input redirect first, the shell
+# reports the missing file before 2> is in place.
+test_no_cmdline_read_puts_its_error_redirect_last() {
+    got=$(cd "$OYG_SRC" && grep -nE '<"[^"]*cmdline" 2>' oyg install.sh uninstall.sh lib/*.sh modules/*.sh scripts/*.sh)
+    assert_eq "$got" ""
+}
+
+test_mode_like_copies_the_mode_of_the_file_it_replaces() {
+    load_lib
+    : >"$T_TMP/orig" && chmod 600 "$T_TMP/orig"
+    : >"$T_TMP/new" && chmod 600 "$T_TMP/new"
+    oyg_mode_like "$T_TMP/orig" "$T_TMP/new"
+    assert_eq "$(file_mode "$T_TMP/new")" "600"
+}
+
+test_mode_like_prefers_the_backups_mode() {
+    load_lib
+    : >"$T_TMP/orig" && chmod 600 "$T_TMP/orig"
+    : >"$T_TMP/backup" && chmod 640 "$T_TMP/backup"
+    : >"$T_TMP/new"
+    oyg_mode_like "$T_TMP/orig" "$T_TMP/new" "$T_TMP/backup"
+    assert_eq "$(file_mode "$T_TMP/new")" "640"
+}
+
+# The boot hook runs modules with none of the options a harden was given (#16).
+test_an_option_given_once_is_read_back_when_unset() {
+    as_root
+    load_lib
+    OYG_T_OPT="a b"
+    oyg_option_save OYG_T_OPT t.opt
+    unset OYG_T_OPT
+    assert_eq "$(oyg_option OYG_T_OPT t.opt)" "a b"
+}
+
+test_an_option_set_empty_clears_what_was_saved() {
+    as_root
+    load_lib
+    state_put t.opt "a b"
+    OYG_T_OPT=
+    oyg_option_save OYG_T_OPT t.opt
+    unset OYG_T_OPT
+    assert_eq "$(oyg_option OYG_T_OPT t.opt)" ""
+}
+
+test_a_set_option_wins_over_what_was_saved() {
+    as_root
+    load_lib
+    state_put t.opt "a b"
+    OYG_T_OPT=c
+    assert_eq "$(oyg_option OYG_T_OPT t.opt)" "c"
+}

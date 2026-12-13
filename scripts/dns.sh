@@ -61,14 +61,14 @@ _accept_upstream() {
 # once ConnMan adopted the sink as the service DNS, every source named it,
 # the sink forwarded to itself and the TV had no DNS at all (2026-09-14).
 discover_upstream() {
+    _accept_upstream "${OYG_DNS_UPSTREAM:-}" OYG_DNS_UPSTREAM && return 0
     if have "$CONNMANCTL"; then
         _du_ip=$("$CONNMANCTL" services 2>/dev/null \
             | sed -n 's/.*Nameservers=\(\([0-9]\{1,3\}\.\)\{3\}[0-9]\{1,3\}\).*/\1/p' | head -n 1)
         _accept_upstream "$_du_ip" connmanctl && return 0
     fi
     if have luna-send; then
-        _du_status=$(luna-send -n 1 -f 'luna://com.webos.service.connectionmanager/getStatus' \
-            '{}' </dev/null 2>/dev/null)
+        _du_status=$(oyg_luna luna://com.webos.service.connectionmanager/getStatus '{}')
         # Only dns1/dns2: the first IPv4 in getStatus is the netmask.
         for _du_key in dns1 dns2; do
             _du_ip=$(printf '%s' "$_du_status" | tr ',' '\n' | grep "\"$_du_key\"" \
@@ -181,7 +181,7 @@ _resolv_content_ok() {
 # (F47). Rewritten in place, never moved, so a live bind shows the change.
 _write_resolv_src() {
     _ws=$(printf '# own-your-glass DNS sinkhole (managed file; bind-mounted over /etc/resolv.conf)\nnameserver %s' "$DNS_BIND")
-    if [ "${OYG_DNS_FALLBACK:-0}" = "1" ]; then
+    if [ "$(oyg_option OYG_DNS_FALLBACK network.dns_fallback)" = "1" ]; then
         _ws=$(printf '%s\nnameserver %s' "$_ws" "$1")
     fi
     if [ "$(cat "$RESOLV_SRC" 2>/dev/null)" != "$_ws" ]; then
@@ -237,7 +237,7 @@ _arm_autorevert() {
 }
 
 _cancel_autorevert() {
-    _ca=$(oyg_live_pid "$TIMER_PID")
+    _ca=$(oyg_pid_runs "$TIMER_PID" _autorevert)
     rm -f "$TIMER_PID" 2>/dev/null
     if [ -n "$_ca" ] && [ "$_ca" != "$$" ]; then
         kill -TERM "$_ca" 2>/dev/null
@@ -259,16 +259,9 @@ _autorevert() {
     exit 0
 }
 
-# The pid file lives under /var and outlives a reboot: only a live
-# watch-dns process counts.
-_watchdog_alive() {
-    _wa=$(oyg_live_pid "$WATCHDOG_PID") \
-        && tr '\0' ' ' <"/proc/$_wa/cmdline" 2>/dev/null | grep -q 'watch-dns'
-}
-
 _spawn_watchdog() {
     [ -r "$WATCHDOG" ] || return 0
-    _watchdog_alive && return 0
+    oyg_pid_runs "$WATCHDOG_PID" watch-dns >/dev/null && return 0
     rm -f "$WATCHDOG_PID" 2>/dev/null
     nohup sh "$WATCHDOG" </dev/null >>"$DNS_LOG" 2>&1 &
     # Time for the watchdog to write its own pid file.
@@ -300,6 +293,7 @@ cmd_apply() {
         return 2
     fi
     ensure_dirs
+    oyg_option_save OYG_DNS_FALLBACK network.dns_fallback
     if ! _write_resolv_src "$up"; then
         err "dns: cannot write $RESOLV_SRC"
         return 1
@@ -422,7 +416,7 @@ cmd_stop() {
     require_root
     stop_rc=0
 
-    if wpid=$(oyg_live_pid "$WATCHDOG_PID"); then
+    if wpid=$(oyg_pid_runs "$WATCHDOG_PID" watch-dns); then
         kill -TERM "$wpid" 2>/dev/null
         ok "dns: stopped watchdog (pid $wpid)"
     fi
@@ -432,10 +426,10 @@ cmd_stop() {
     cmd_revert
 
     if [ -r "$STATE_PID" ]; then
-        if pid=$(oyg_live_pid "$STATE_PID"); then
+        if pid=$(oyg_pid_runs "$STATE_PID" dnssink); then
             _signal_resolver TERM "$pid"
             oyg_nap 0.4
-            kill -0 "$pid" 2>/dev/null && _signal_resolver KILL "$pid"
+            oyg_pid_runs "$STATE_PID" dnssink >/dev/null && _signal_resolver KILL "$pid"
         fi
         rm -f "$STATE_PID" 2>/dev/null
     else

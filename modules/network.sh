@@ -74,7 +74,7 @@ _mod_network_blackhole() {
 }
 
 _mod_network_unblackhole() {
-    _n_rc=0
+    _n_left=""
     for _n_ip in $(state_get "$2"); do
         if ! _mod_network_blackholed "$_n_ip"; then
             ok "network: $1 — $_n_ip already not blackholed"
@@ -84,11 +84,14 @@ _mod_network_unblackhole() {
             ok "network: $1 — removed blackhole $_n_ip"
         else
             warn "network: $1 — failed to del blackhole $_n_ip"
-            _n_rc=1
+            _n_left="$_n_left $_n_ip"
         fi
     done
+    if [ -n "$_n_left" ]; then
+        state_put "$2" $_n_left
+        return 1
+    fi
     state_drop "$2"
-    return $_n_rc
 }
 
 # Added to what earlier runs recorded: after a STRICT run and then a plain
@@ -146,7 +149,7 @@ _mod_network_dns_sh() {
 _mod_network_variant_c_on() {
     oyg_mounted /etc/systemd/system/scripts/connman.sh || return 1
     [ "$(oyg_dns_bind)" = "127.0.0.1" ] || return 1
-    tr '\0' ' ' <"/proc/$(oyg_pids_named connmand | head -n 1)/cmdline" 2>/dev/null \
+    tr '\0' ' ' 2>/dev/null <"/proc/$(oyg_pids_named connmand | head -n 1)/cmdline" \
         | grep -qE ' (-r|--nodnsproxy) ' || return 1
     grep -q ' 0100007F:0035 ' /proc/net/udp 2>/dev/null
 }
@@ -293,7 +296,6 @@ mod_network_layer3_harden() {
             warn "network: layer3 — $domain did not resolve; skipping"
         elif _mod_network_blackholed "$addr"; then
             ok "network: layer3 — $addr ($domain) already blackholed"
-            added="$added $addr"
         elif _mod_network_blackhole layer3 "$addr" "$domain"; then
             added="$added $addr"
         fi
@@ -361,7 +363,7 @@ mod_network_harden() {
     require_root
     ensure_dirs
 
-    warn "network: OYG_NETWORK_BLOCK=1 (enabling all three layers)."
+    warn "network: OYG_NETWORK_BLOCK=1 (enabling layers 1 and 2; 3 and 4 are opt-in)."
     [ "${OYG_NETWORK_STRICT:-0}" = "1" ] \
         && warn "network: OYG_NETWORK_STRICT=1 — ThinQ / voice / AI / LG cloud will be BLOCKED." \
         || ok "network: STRICT section skipped (set OYG_NETWORK_STRICT=1 to also block ThinQ etc.)"
@@ -424,9 +426,13 @@ mod_network_layer1_restore() {
 }
 
 mod_network_layer2_restore() {
-    have ip || { err "network: ip missing"; return 1; }
     l2_rc=0
-    _mod_network_unblackhole layer2 "$RESOLV_ROUTES_KEY" || l2_rc=1
+    if ! have ip; then
+        err "network: ip missing"
+        l2_rc=1
+    elif ! _mod_network_unblackhole layer2 "$RESOLV_ROUTES_KEY"; then
+        l2_rc=1
+    fi
     _mod_network_resolv_saved || return $l2_rc
     if oyg_dry; then
         printf 'DRY-RUN: cp %s %s\n' "$bak" "$target"
@@ -474,7 +480,7 @@ mod_network_restore() {
     mod_network_layer3_restore || net_rc=1
     mod_network_layer2_restore || net_rc=1
     mod_network_layer1_restore || net_rc=1
-    for _n_key in applied strict ipblock dns_override dns_resolver variant_c; do
+    for _n_key in applied strict ipblock dns_override dns_resolver dns_fallback variant_c; do
         state_drop "network.$_n_key"
     done
     return $net_rc
@@ -490,7 +496,7 @@ mod_network_layer1_status() {
 
 mod_network_layer2_status() {
     bh_count=$(ip route show 2>/dev/null | grep -c '^blackhole')
-    pub_count=$(printf '%s\n' "$PUBLIC_RESOLVERS" | wc -l | tr -d ' ')
+    pub_count=$(printf '%s\n' "$PUBLIC_RESOLVERS" | wc -w | tr -d ' ')
     if [ "$bh_count" = "0" ]; then
         print_status FAIL "network: layer2 — no blackhole routes in kernel routing table"
     elif [ "$bh_count" -lt "$pub_count" ] 2>/dev/null; then

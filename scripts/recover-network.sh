@@ -15,14 +15,19 @@ say() { printf '%s\n' "$*"; }
 
 say "== recover-network =="
 
-if [ -x "$OYG_HERE/dns.sh" ]; then
-    if sh "$OYG_HERE/dns.sh" stop 2>&1 | sed 's/^/   /'; then
-        say "OK   sinkhole stopped; /etc/resolv.conf override removed"
-    else
-        say "WARN dns.sh stop reported a problem (continuing)"
-    fi
-    # In case dns.sh stop left the override mounted.
-    for m in $(awk '$5 ~ /resolv\.conf\.sinkhole/{print $5}' /proc/self/mountinfo 2>/dev/null); do
+if [ -f "$OYG_HERE/dns.sh" ]; then
+    # dns.sh's exit status comes down the pipe after its output: an `if` on
+    # the pipe would test the last command's.
+    { sh "$OYG_HERE/dns.sh" stop 2>&1; echo "@@dns.sh exit $?"; } | while IFS= read -r line; do
+        case $line in
+            "@@dns.sh exit 0") say "OK   sinkhole stopped; /etc/resolv.conf override removed" ;;
+            "@@dns.sh exit "*) say "WARN dns.sh stop reported a problem (continuing)" ;;
+            *) say "   $line" ;;
+        esac
+    done
+    # In case dns.sh stop left the override mounted. The sink file is the
+    # bind's root (field 4); the mount point is field 5.
+    for m in $(awk '$4 ~ /resolv\.conf\.sinkhole/ { print $5 }' /proc/self/mountinfo 2>/dev/null); do
         umount "$m" 2>/dev/null && say "OK   unmounted $m"
     done
 else

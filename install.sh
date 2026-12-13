@@ -69,14 +69,26 @@ install_files() {
     copy 0644 "$OYG_DST/lib" "$OYG_SRC/lib/common.sh"
     copy 0644 "$OYG_DST/modules" "$OYG_SRC"/modules/*.sh
     copy 0644 "$OYG_DST/etc" "$OYG_SRC"/etc/*.txt "$OYG_SRC"/etc/*.png
-    # Left by 0.8.11 and older; a sink still running from it is swapped at its
-    # next restart.
-    rm -f "$OYG_DST/scripts/dnssink.py"
     for f in "$OYG_SRC"/scripts/*.sh "$OYG_SRC"/scripts/*.py "$OYG_SRC"/scripts/*.js; do
         case ${f##*/} in
-            build-app.sh|refresh-blocklist.sh) ;;
+            build-app.sh|refresh-blocklist.sh) rm -f "$OYG_DST/scripts/${f##*/}" ;;
             *) copy 0755 "$OYG_DST/scripts" "$f" ;;
         esac
+    done
+    prune lib
+    prune modules
+    prune scripts
+    rm -f "$OYG_DST/etc/domains.txt"
+    [ "$OYG_SRC" = "$OYG_DST" ] || rm -f "$OYG_DST/install.sh"
+}
+
+# What an earlier version installed and this one does not ship: oyg loads
+# every file in modules/. A sink still running from a removed dnssink.py is
+# swapped at its next restart.
+prune() {
+    for _p_f in "$OYG_DST/$1"/*; do
+        [ -f "$_p_f" ] || continue
+        [ -f "$OYG_SRC/$1/${_p_f##*/}" ] || rm -f "$_p_f"
     done
 }
 
@@ -184,9 +196,12 @@ rekill() {
     done <"$1"
 }
 
+# Appended to, like the late passes: a main block still writing when they
+# start would write over their lines.
+: >"$BOOT_LOG"
 {
     date '+%Y-%m-%dT%H:%M:%S boot-hook start'
-    OYG_ROOT=$OYG_DST
+    export OYG_ROOT="$OYG_DST"
     if [ -r "$OYG_DST/lib/common.sh" ]; then
         . "$OYG_DST/lib/common.sh"
     else
@@ -286,7 +301,7 @@ rekill() {
         "$OYG" harden --only perms
     fi
     date '+%Y-%m-%dT%H:%M:%S boot-hook done'
-} >"$BOOT_LOG" 2>&1
+} >>"$BOOT_LOG" 2>&1
 EOF
     } >"$INIT_HOOK"
     chmod 0755 "$INIT_HOOK"

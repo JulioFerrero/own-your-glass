@@ -92,7 +92,8 @@ _mod_debloat_binaries() {
 }
 
 _mod_debloat_argv_matches() {
-    tr '\0' '\n' <"$1" 2>/dev/null | {
+    # 2> first: the < of a process gone mid-scan fails before a later 2> applies.
+    tr '\0' '\n' 2>/dev/null <"$1" | {
         IFS= read -r argv0 || exit 1
         [ "${argv0##*/}" = "$2" ] || exit 1
         while IFS= read -r arg; do
@@ -418,7 +419,7 @@ mod_debloat_status() {
             print_status FAIL "$proc ($path) NOT bound to /dev/null — preload live"
             continue
         fi
-        still=$(_mod_debloat_pids_for "$proc")
+        still=$(_mod_debloat_pids_for "$proc" | oyg_join)
         if [ -n "$still" ]; then
             print_status FAIL "$proc ($path) bound but process still running (pids: $still)"
         else

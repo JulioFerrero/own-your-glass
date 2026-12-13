@@ -163,7 +163,7 @@ function parseQuery(buf) {
 }
 
 function encodeName(qname) {
-    var parts = qname.replace(/\.+$/, '').split('.'), bufs = [];
+    var name = qname.replace(/\.+$/, ''), parts = name ? name.split('.') : [], bufs = [];
     for (var i = 0; i < parts.length; i++) {
         var b = ascii(parts[i]);
         if (b.length > 63) b = b.slice(0, 63);
@@ -457,6 +457,9 @@ function parseArgs(argv) {
     o.upstreamTimeout = parseFloat(o.upstreamTimeout);
     o.cacheSize = parseInt(o.cacheSize, 10);
     o.cacheTtl = parseInt(o.cacheTtl, 10);
+    if (isNaN(o.port)) { errline(PROG + ': --port needs a number'); process.exit(2); }
+    if (isNaN(o.cacheSize)) { errline(PROG + ': --cache-size needs a number'); process.exit(2); }
+    if (isNaN(o.cacheTtl)) { errline(PROG + ': --cache-ttl needs a number'); process.exit(2); }
     return o;
 }
 

@@ -118,7 +118,7 @@ def parse_tls_sni(payload):
     if 5 + rec_len > len(payload) or payload[5] != 0x01:
         return None
     p = 9 + 2 + 32
-    if p > len(payload):
+    if p + 1 > len(payload):
         return None
     p += 1 + payload[p]
     if p + 2 > len(payload):
@@ -154,13 +154,14 @@ def parse_l3(frame):
     if len(frame) < 18:
         return None
     etype = struct.unpack_from(">H", frame, 12)[0]
+    off = 14
     if etype == ETH_P_VLAN:
         etype = struct.unpack_from(">H", frame, 16)[0]
-        frame = frame[:12] + frame[18:]
+        off = 18
     if etype == ETH_P_IP:
-        return parse_ipv4(frame, 14)
+        return parse_ipv4(frame, off)
     if etype == ETH_P_IP6:
-        return parse_ipv6(frame, 14)
+        return parse_ipv6(frame, off)
     return None
 
 
@@ -435,7 +436,10 @@ def main():
                 frame, _ = s.recvfrom(65535)
             except BlockingIOError:
                 continue
-            handle_frame(frame, time.time(), my_mac, want, excluded, counts, out, pcap_fh)
+            try:
+                handle_frame(frame, time.time(), my_mac, want, excluded, counts, out, pcap_fh)
+            except (IndexError, struct.error):
+                counts.parse_skip += 1
     except KeyboardInterrupt:
         pass
     finally:

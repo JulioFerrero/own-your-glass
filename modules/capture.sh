@@ -120,7 +120,7 @@ mod_capture_restore() {
         run chmod "$orig" "$CAPTURE_PATH" 2>/dev/null && ok "capture: $CAPTURE_PATH mode restored to $orig"
     fi
     if [ "$(state_get capture.strategy)" = "chattr-immutable" ] && _capture_is_file && have chattr; then
-        chattr -i "$CAPTURE_PATH" 2>/dev/null && ok "capture: immutable flag cleared"
+        run chattr -i "$CAPTURE_PATH" 2>/dev/null && ok "capture: immutable flag cleared"
     fi
 
     case $(state_get capture.vtcap.neutralised) in
@@ -146,8 +146,9 @@ mod_capture_restore() {
             ;;
     esac
 
-    for k in capture.strategy capture.file.mode.orig capture.vtcap.mode.orig \
-             capture.vtcap.neutralised capture.vtcap.bind capture.watcher capture.applied; do
+    for k in capture.strategy capture.file capture.file.missing_at_harden capture.file.mode.orig \
+             capture.vtcap.mode.orig capture.vtcap.neutralised capture.vtcap.bind capture.watcher \
+             capture.applied; do
         state_drop "$k"
     done
     return $crc

@@ -22,6 +22,12 @@ online() {
     fi
 }
 
+# dns.pid outlives a reboot, and then can name any process.
+sink_pid() {
+    _sp=$(cat "$OYG_ROOT/dns.pid" 2>/dev/null)
+    tr '\0' ' ' 2>/dev/null <"/proc/${_sp:-0}/cmdline" | grep -q dnssink && printf '%s\n' "$_sp"
+}
+
 # go-c.done cancels only go-c.sh's own timer, which checks it before calling
 # this. Any other caller means it: Variant C stays off until go-c.sh runs again.
 rm -f "$OYG_ROOT/go-c.done"
@@ -30,14 +36,13 @@ say "starting"
 # The sink lets go of 127.0.0.1:53 first: finding the port taken, the stock
 # connmand's proxy falls back to ::1, which does not answer on this TV, and
 # every lookup fails until a reboot.
-SP=$(cat "$OYG_ROOT/dns.pid" 2>/dev/null)
-[ -n "$SP" ] && grep -q dnssink "/proc/$SP/cmdline" 2>/dev/null && kill "$SP" 2>/dev/null
+SP=$(sink_pid) && kill "$SP" 2>/dev/null
 pkill -f 'dnssink\.' 2>/dev/null
 n=0
 while [ $n -lt 10 ] && grep -q ' 0100007F:0035 ' /proc/net/udp 2>/dev/null; do
     sleep 1; n=$((n + 1))
 done
-[ $n -ge 10 ] && kill -9 "$SP" 2>/dev/null
+[ $n -ge 10 ] && SP=$(sink_pid) && kill -9 "$SP" 2>/dev/null
 
 if awk -v t="$LAUNCHER" '$5 == t { f = 1 } END { exit !f }' /proc/self/mountinfo; then
     umount "$LAUNCHER" && say "stock launcher restored"

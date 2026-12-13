@@ -23,7 +23,7 @@ kill_matching() {
     fi
     for d in /proc/[0-9]*; do
         [ "${d#/proc/}" = "$$" ] && continue
-        tr '\0' ' ' <"$d/cmdline" 2>/dev/null | grep -qF -- "$1" && kill -TERM "${d#/proc/}" 2>/dev/null
+        tr '\0' ' ' 2>/dev/null <"$d/cmdline" | grep -qF -- "$1" && kill -TERM "${d#/proc/}" 2>/dev/null
     done
     return 0
 }
@@ -77,7 +77,7 @@ remove_tool_tree() {
     else
         log "no tool tree present"
     fi
-    for f in /var/lib/own-your-glass/services.stopped /var/lib/own-your-glass/services.kill; do
+    for f in "$OYG_DST/services.stopped" "$OYG_DST/services.kill"; do
         [ -e "$f" ] || continue
         if rm -f "$f"; then
             log "removed $f"

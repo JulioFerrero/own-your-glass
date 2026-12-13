@@ -69,7 +69,7 @@ mod_voice_status() {
             print_status FAIL "voice: $name ($path) NOT bound to /dev/null — pipeline live"
             continue
         fi
-        still=$(_mod_voice_pids_for "$name")
+        still=$(_mod_voice_pids_for "$name" | oyg_join)
         if [ -n "$still" ]; then
             any_fail=1
             print_status FAIL "voice: $name ($path) bound but process still running (pids: $still)"

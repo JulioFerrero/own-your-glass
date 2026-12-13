@@ -163,7 +163,7 @@ logit "systemctl restart connman returned rc=$?"
 n=0
 while [ $n -lt 90 ]; do
     p=$(pidof connmand)
-    if [ -n "$p" ] && tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null | grep -qE ' (-r|--nodnsproxy) ' \
+    if [ -n "$p" ] && tr '\0' ' ' 2>/dev/null <"/proc/$p/cmdline" | grep -qE ' (-r|--nodnsproxy) ' \
         && ! connmand_on_53 "$p"; then
         logit "connmand (pid $p) runs with -r and does not hold 127.0.0.1:53 after ${n}s — proxy is OFF"
         break
@@ -205,8 +205,8 @@ case $got_allowed in
 esac
 [ -n "$got_addr" ] || roll_back "VERIFY FAILED: $IFACE has no address"
 
-tp=$(cat "$OYG_ROOT/go-c-rollback.pid" 2>/dev/null)
-[ -n "$tp" ] && kill "$tp" 2>/dev/null && rm -f "$OYG_ROOT/go-c-rollback.pid"
+tp=$(oyg_pid_runs "$OYG_ROOT/go-c-rollback.pid" go-c.sh) && kill "$tp" 2>/dev/null
+rm -f "$OYG_ROOT/go-c-rollback.pid"
 touch "$OYG_ROOT/go-c.done"
 logit "=== SUCCESS: rollback cancelled. ConnMan proxy is OFF; sink owns 127.0.0.1:53 ==="
 wait_online "$T0"

@@ -99,6 +99,21 @@ test_boot_hook_late_pass_stops_a_job_upstart_started_later() {
     assert_contains "$(cat "$T_TMP/dst/boot.log")" "services, late: stopped contentminer.service"
 }
 
+# On a TV the late pass starts while the main block may still be writing (a
+# hook that runs past 120 s): the main block must not write over its lines.
+test_boot_hook_keeps_the_late_pass_lines_of_a_slow_hook() {
+    _install
+    # shellcheck disable=SC2016 # expanded by the stub
+    stub systemctl 'case $1 in list-unit-files) printf "%s enabled\n" contentminer.service avahi-daemon.service dmost.service ;; esac'
+    # shellcheck disable=SC2016 # expanded by the stub
+    stub date 'case $* in *done*) sleep 2 ;; esac; exec "$T_TMP/bin/date" "$@"'
+    _boot
+    log=$(cat "$T_TMP/dst/boot.log")
+    assert_contains "$log" "services, late: stopped contentminer.service"
+    assert_contains "$log" "debloat, late: stopped dmost.service"
+    assert_contains "$log" "boot-hook done"
+}
+
 test_network_module_skips_variant_c_without_systemd() {
     upstart_stub
     as_root
@@ -156,6 +171,43 @@ test_uninstall_keeps_a_folder_the_other_toolkit_uses() {
     assert_contains "$(cat "$T_TMP/uninstall.out")" "the folder is kept"
 }
 
+# Without pkill every process is scanned, and some exit mid-scan.
+test_uninstall_is_quiet_about_a_process_that_exits_mid_scan() {
+    _install
+    printf '#!/bin/sh\nexit 0\n' >"$T_TMP/dst/oyg"
+    OYG_DST=$T_TMP/dst INIT_HOOK=$T_TMP/initd/oyg OYG_OTHER_APP=$T_TMP/no-app \
+        sh "$OYG_SRC/uninstall.sh" >"$T_TMP/uninstall.out" 2>&1
+    assert_not_contains "$(cat "$T_TMP/uninstall.out")" "cmdline"
+}
+
+# At boot OYG_ROOT is not in the environment: set but not exported, every
+# oyg the hook ran used the default folder.
+test_boot_hook_hands_its_folder_to_oyg() {
+    _install
+    printf 'capture.wanted=1\n' >"$T_TMP/dst/state"
+    # shellcheck disable=SC2016 # expanded by the fake oyg
+    printf '#!/bin/sh\necho "${OYG_ROOT:-unset}" >>"%s"\n' "$T_TMP/seen" >"$T_TMP/dst/oyg"
+    (unset OYG_ROOT; _boot)
+    assert_eq "$(cat "$T_TMP/seen")" "$T_TMP/dst"
+}
+
+test_uninstall_of_another_folder_leaves_the_default_install_alone() {
+    container_only
+    rm -rf /var/lib/own-your-glass
+    mkdir -p /var/lib/own-your-glass
+    printf 'contentminer.service\n' >/var/lib/own-your-glass/services.stopped
+    printf 'iot-client\n' >/var/lib/own-your-glass/services.kill
+    _install
+    printf '#!/bin/sh\nexit 0\n' >"$T_TMP/dst/oyg"
+    OYG_DST=$T_TMP/dst INIT_HOOK=$T_TMP/initd/oyg OYG_OTHER_APP=$T_TMP/no-app \
+        sh "$OYG_SRC/uninstall.sh" >"$T_TMP/uninstall.out" 2>&1
+    left=$(ls /var/lib/own-your-glass | tr '\n' ' ')
+    rm -rf /var/lib/own-your-glass
+    assert_eq "$left" "services.kill services.stopped " "default install"
+    [ -e "$T_TMP/dst" ] && fail "uninstall left its own folder: $(cat "$T_TMP/uninstall.out")"
+    return 0
+}
+
 test_capture_watcher_leaves_a_symlink_alone() {
     container_only
     _install
@@ -167,4 +219,20 @@ test_capture_watcher_leaves_a_symlink_alone() {
     _watch_capture_once
     assert_eq "$(file_mode /tmp/capture.rgb)" "0"
     rm -f /tmp/capture.rgb
+}
+
+# A module an earlier version installed would still run: oyg loads every file
+# in modules/.
+test_install_removes_files_this_version_no_longer_ships() {
+    mkdir -p "$T_TMP/dst/modules" "$T_TMP/dst/scripts" "$T_TMP/dst/lib" "$T_TMP/dst/etc" "$T_TMP/dst/backup"
+    for f in modules/old.sh scripts/notify.sh scripts/build-app.sh lib/old.sh etc/domains.txt install.sh backup/eula.orig; do
+        printf 'old\n' >"$T_TMP/dst/$f"
+    done
+    _install
+    for f in modules/old.sh scripts/notify.sh scripts/build-app.sh lib/old.sh etc/domains.txt install.sh; do
+        [ ! -e "$T_TMP/dst/$f" ] || fail "$f is still there"
+    done
+    [ -f "$T_TMP/dst/backup/eula.orig" ] || fail "a backup was removed"
+    [ -f "$T_TMP/dst/modules/policy.sh" ] || fail "a shipped module was removed"
+    [ -f "$T_TMP/dst/scripts/dns.sh" ] || fail "a shipped script was removed"
 }

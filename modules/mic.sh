@@ -178,9 +178,11 @@ _mod_mic_check() {
         print_status OK "mic: $1 bind-mounted to /dev/null (no ALSA device string derivable)"
         return 0
     fi
-    _m_out=$(arecord -D "$_m_alsa" -f S16_LE -r 16000 -c 1 -d 1 -t raw 2>/dev/null)
-    _m_rc=$?
-    _m_bytes=$(printf '%s' "$_m_out" | wc -c | tr -d ' ')
+    # wc counts from the pipe: $(...) drops NULs, and silence is all NULs.
+    _m_out=$( { { arecord -D "$_m_alsa" -f S16_LE -r 16000 -c 1 -d 1 -t raw 2>/dev/null
+                  echo "rc=$?" >&3; } | wc -c; } 3>&1 )
+    _m_rc=$(printf '%s\n' "$_m_out" | sed -n 's/^rc=//p')
+    _m_bytes=$(printf '%s\n' "$_m_out" | sed '/^rc=/d; s/ //g')
     if [ "$_m_bytes" = "0" ] || [ "$_m_rc" != "0" ]; then
         print_status OK "mic: $_m_alsa ($1) bound, arecord produced 0 bytes / rc=$_m_rc"
         return 0

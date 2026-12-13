@@ -492,6 +492,7 @@ function stopTimers() {
 }
 function run(act) {
   if (busy) { queued = act; paintQueued(); return; }
+  busyUntil = 0;
   busy = true;
   setVerdict("busy", "<b>running</b> " + labelOf(act) + "&hellip;");
   appDir().then(function (dir) {
@@ -547,11 +548,14 @@ function follow() {
     }
     if (!job || !text) return;
     job.lastLineAt = Date.now();
-    var heads = job.act === "apply" && text.match(/^==\s*([a-z]+):\s*harden\s*==$/gm);
+    if (job.act !== "apply") return;
+    var heads = text.match(/^==\s*([a-z]+):\s*harden\s*==$/gm);
     if (heads) {
       job.total = MODULES.length;
       job.seen = Math.min(heads.length, job.total);
       job.phase = "Hardening " + heads[heads.length - 1].replace(/^==\s*/, "").replace(/:.*$/, "");
+    } else if (!job.total) {
+      job.phase = "Installing toolkit";
     }
   });
 }

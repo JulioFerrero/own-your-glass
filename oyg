@@ -45,6 +45,10 @@ Environment flags (read by individual modules):
                              (default = back to the toolkit's)
   OYG_LAUNCHER_KEEP="<id>"   app IDs the launcher module never hides
 
+  OYG_POLICY_KEEP, OYG_LAUNCHER_KEEP, OYG_LAUNCHER_TRIM, OYG_LOG_INTERVAL,
+  OYG_DNS_FALLBACK and OYG_TOS_IDS are saved when set, for the boot hook:
+  unset = as last applied, "" = back to the default; restore forgets them.
+
 Available modules:
   services   stop+kill contentminer/objectdetection/adoverlay/acr/remotediag (and iot-client/pushclient if OYG_AGGRESSIVE=1); also handles luna-launched LS2 services
   capture    neutralise /tmp/capture.rgb screen leak + vtCaptureTestSuite

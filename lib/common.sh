@@ -96,6 +96,23 @@ state_drop() {
     rm -f "$tmp" 2>/dev/null
 }
 
+# The boot hook, Apply and the watchdog run without the options a harden was
+# given (#16): a set option wins, even empty; an unset one reads back what
+# oyg_option_save kept.
+oyg_option() {
+    eval "_o_set=\${$1+1} _o_val=\${$1-}"
+    if [ -n "$_o_set" ]; then
+        printf '%s\n' "$_o_val"
+    else
+        state_get "$2" 2>/dev/null
+    fi
+}
+
+oyg_option_save() {
+    eval "_o_set=\${$1+1} _o_val=\${$1-}"
+    [ -z "$_o_set" ] || state_put "$2" "$_o_val"
+}
+
 oyg_list_add() {
     [ -n "$2" ] || return 0
     oyg_dry && { printf 'DRY-RUN: echo %s >> %s\n' "$2" "$1"; return 0; }
@@ -153,8 +170,8 @@ oyg_chmod_back() {
 oyg_mode_like() {
     _m_mode=""
     [ -n "${3:-}" ] && [ -f "$3" ] && ! grep -q '^SENTINEL=absent' "$3" 2>/dev/null \
-        && _m_mode=$(stat -c '%a' "$3" 2>/dev/null)
-    [ -n "$_m_mode" ] || _m_mode=$(stat -c '%a' "$1" 2>/dev/null)
+        && _m_mode=$(oyg_mode "$3")
+    [ -n "$_m_mode" ] || _m_mode=$(oyg_mode "$1")
     chmod "${_m_mode:-644}" "$2" 2>/dev/null
     return 0
 }
@@ -463,16 +480,18 @@ oyg_unit_down() {
     else
         warn "$1: could not record $3 in boot-enforced stop list"
     fi
-    if oyg_list_add "$7" "$4"; then
-        ok "$1: $2 added to boot-enforced kill list ($7)"
-    else
-        warn "$1: could not record $4 in boot-enforced kill list"
+    if [ -n "$4" ]; then
+        if oyg_list_add "$7" "$4"; then
+            ok "$1: $2 added to boot-enforced kill list ($7)"
+        else
+            warn "$1: could not record $4 in boot-enforced kill list"
+        fi
     fi
 
     if [ "$_d_stopped" = 1 ] && [ "$_d_killed" = 1 ]; then
         ok "$1: $2 — unit stopped + $_d_pnote (pid $_d_pids)"
     elif [ "$_d_stopped" = 1 ]; then
-        ok "$1: $2 — unit stopped ($_d_unote)"
+        ok "$1: $2 — unit stopped, $_d_pnote"
     elif [ "$_d_killed" = 1 ]; then
         ok "$1: $2 — $_d_pnote (pid $_d_pids)"
     else
@@ -495,10 +514,18 @@ oyg_live_pid() {
     [ -n "$_l_pid" ] && kill -0 "$_l_pid" 2>/dev/null && printf '%s\n' "$_l_pid"
 }
 
+# oyg_pid_runs <pid file> <text in its argv> — prints the pid. Pid files
+# under /var outlive a reboot, and then can name any process.
+oyg_pid_runs() {
+    _pr_pid=$(oyg_live_pid "$1") || return 1
+    tr '\0' ' ' 2>/dev/null <"$OYG_PROC/$_pr_pid/cmdline" | grep -qF -- "$2" || return 1
+    printf '%s\n' "$_pr_pid"
+}
+
 # The argv check keeps a reused pid from passing for the watcher.
 oyg_watcher_alive() {
     _w_pid=$(oyg_live_pid "$OYG_WATCHERS/$(basename "$1" .sh).pid") || return 1
-    tr '\0' '\n' <"/proc/$_w_pid/cmdline" 2>/dev/null | grep -qxF -- "$1"
+    tr '\0' '\n' 2>/dev/null <"/proc/$_w_pid/cmdline" | grep -qxF -- "$1"
 }
 
 oyg_watcher_start() {

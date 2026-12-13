@@ -119,3 +119,21 @@ test_harden_gives_back_a_loopback_an_older_version_bound() {
     assert_eq "$(grep -c '^mic.node.pcmC1D4c' "$OYG_ROOT/state")" "0"
     assert_contains "$(cat "$OYG_ROOT/state")" "mic.node.pcmC1D0c.bound=1"
 }
+
+_bound_node_records() {
+    load_module mic
+    oyg_mounted() { return 0; }
+    stub arecord "$1"
+    _mod_mic_check /dev/snd/pcmC1D0c
+}
+
+# A silent room records as all-zero bytes, and $(...) drops NULs.
+test_status_fails_when_a_bound_mic_still_records_silence() {
+    out=$(_bound_node_records 'head -c 32000 /dev/zero')
+    assert_eq "$out" "FAIL     mic: hw:1,0 (/dev/snd/pcmC1D0c) bound BUT arecord produced 32000 bytes — re-apply required"
+}
+
+test_status_is_ok_when_arecord_cannot_open_a_bound_mic() {
+    out=$(_bound_node_records 'echo "audio open error" >&2; exit 1')
+    assert_eq "$out" "OK       mic: hw:1,0 (/dev/snd/pcmC1D0c) bound, arecord produced 0 bytes / rc=1"
+}

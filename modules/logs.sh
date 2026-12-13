@@ -4,7 +4,8 @@ OYG_MOD_LOGS=1
 # plain text before anything can stop them: clearing both every
 # OYG_LOG_INTERVAL seconds only limits how long they stay (F5).
 
-LOG_INTERVAL=${OYG_LOG_INTERVAL:-60}
+LOG_INTERVAL=$(oyg_option OYG_LOG_INTERVAL logs.interval)
+LOG_INTERVAL=${LOG_INTERVAL:-60}
 MSG_LOG=/tmp/var/log/messages
 VOICE_LOG=/tmp/app.voice.log
 LOGS_WATCHER="$OYG_ROOT/watch-logs.sh"
@@ -35,6 +36,8 @@ mod_logs_harden() {
     state_put logs.watcher "$LOGS_WATCHER"
     state_put logs.interval "$LOG_INTERVAL"
     state_put logs.applied 1
+    OYG_LOG_INTERVAL=$LOG_INTERVAL
+    export OYG_LOG_INTERVAL
     oyg_watcher_start "$LOGS_WATCHER" || warn "logs: watcher did not start"
     warn "logs: this is DAMAGE LIMITATION — transcription happens before we can intervene"
 }

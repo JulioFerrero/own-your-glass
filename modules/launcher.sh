@@ -66,8 +66,9 @@ _mod_launcher_save_once() {
 _mod_launcher_targets() {
     stubs=$(oyg_luna "$LAUNCHER_SAM_URI/listApps" '{}' \
         | oyg_jlist apps id type | awk '$2 == "stub" { print $1 }')
+    keep=$(oyg_option OYG_LAUNCHER_KEEP launcher.keep)
     for id in $LAUNCHER_HIDE_IDS $stubs; do
-        case " ${OYG_LAUNCHER_KEEP:-} " in
+        case " $keep " in
             *" $id "*) continue ;;
         esac
         printf '%s\n' "$id"
@@ -79,7 +80,8 @@ _mod_launcher_lp_ids() {
 }
 
 _mod_launcher_lp() {
-    oyg_luna "$LAUNCHER_HLP_URI/$1" "{\"launchPointId\":\"$2\"${3:-}}" | oyg_jok
+    _lp_reply=$(oyg_luna "$LAUNCHER_HLP_URI/$1" "{\"launchPointId\":\"$2\"${3:-}}")
+    printf '%s\n' "$_lp_reply" | oyg_jok
 }
 
 # Prints the dropped IDs. Fails, leaving the file alone, on anything but the
@@ -135,7 +137,7 @@ _mod_launcher_hero_targets() {
 # Other Flutter apps run the same flutter-client binary.
 _mod_launcher_home_pid() {
     for _h_pid in $(oyg_pids_named flutter-client); do
-        tr '\0' ' ' <"/proc/$_h_pid/cmdline" 2>/dev/null | grep -q -- "-i $LAUNCHER_HOME_APP " || continue
+        tr '\0' ' ' 2>/dev/null <"/proc/$_h_pid/cmdline" | grep -q -- "-i $LAUNCHER_HOME_APP " || continue
         echo "$_h_pid"
         return 0
     done
@@ -179,9 +181,11 @@ _mod_launcher_restart_home() {
 # The home log's stamps end in "Z" but are local time, like plain `date`. The
 # first "Unable to load asset" for <app>/home.xml is normal: the home always
 # tries that path before flutter_assets.
+# A busy TV's home can take ~20 s to read its layout (19 s seen with the
+# screen off): a shorter wait undoes a layout that was fine.
 _mod_launcher_layout_ok() {
     n=0
-    while [ "$n" -lt 15 ]; do
+    while [ "$n" -lt "${LAUNCHER_LAYOUT_WAIT:-30}" ]; do
         sleep 1
         n=$((n + 1))
         log_tail=$(awk -v s="[$1" 'substr($0, 1, 20) >= s' "$LAUNCHER_HOME_LOG" 2>/dev/null)
@@ -191,8 +195,9 @@ _mod_launcher_layout_ok() {
     return 1
 }
 
+# _mod_launcher_undo_layout <what went wrong>
 _mod_launcher_undo_layout() {
-    warn "launcher: the home did not take the trimmed layout — undoing it"
+    warn "launcher: $1 — undoing it"
     _mod_launcher_layout_restore
     return 1
 }
@@ -200,14 +205,14 @@ _mod_launcher_undo_layout() {
 # <check>=1: the home must take the trimmed layout, or the layout is undone.
 _mod_launcher_restart_now() {
     since=$(oyg_now)
-    if _mod_launcher_restart_home; then
-        [ "$1" = "1" ] || return 0
-        _mod_launcher_layout_ok "$since" && { ok "launcher: home restarted with $desc"; return 0; }
-    elif [ "$1" != "1" ]; then
-        warn "launcher: the home did not restart — press Home"
-        return 1
+    if ! _mod_launcher_restart_home; then
+        [ "$1" = "1" ] || { warn "launcher: the home did not restart — press Home"; return 1; }
+        _mod_launcher_undo_layout "the home did not restart, so the trimmed layout went unchecked"
+        return
     fi
-    _mod_launcher_undo_layout
+    [ "$1" = "1" ] || return 0
+    _mod_launcher_layout_ok "$since" && { ok "launcher: home restarted with $desc"; return 0; }
+    _mod_launcher_undo_layout "the home did not take the trimmed layout"
 }
 
 _mod_launcher_cancel_deferred() {
@@ -259,7 +264,7 @@ _mod_launcher_check_first_start() {
     if _mod_launcher_layout_ok "$since"; then
         ok "launcher: the home started with the trimmed layout"
     else
-        _mod_launcher_undo_layout
+        _mod_launcher_undo_layout "the home did not take the trimmed layout"
     fi
 }
 
@@ -454,9 +459,7 @@ _mod_launcher_pushlist_harden() {
 }
 
 _mod_launcher_layout_harden() {
-    # Unset keeps what is applied: Apply hardening and the boot hook run
-    # without it.
-    trim=${OYG_LAUNCHER_TRIM-$(state_get launcher.trim)}
+    trim=$(oyg_option OYG_LAUNCHER_TRIM launcher.trim)
     case "$trim" in
         "")
             ok "launcher: layout untouched (OYG_LAUNCHER_TRIM=1 turns the hero into a wallpaper over the app bar)"
@@ -477,8 +480,8 @@ _mod_launcher_layout_harden() {
         printf 'DRY-RUN: home.xml with %s, bind-mount it, restart the home\n' "$desc"
         return 0
     fi
-    _mod_launcher_xml_backup || return 0
-    _mod_launcher_xml_apply "$trim" || return 0
+    _mod_launcher_xml_backup || return 1
+    _mod_launcher_xml_apply "$trim" || return 1
     if [ "$trim" != "wallpaper" ]; then
         _mod_launcher_wallpaper_restore
     elif ! _mod_launcher_wallpaper_harden; then
@@ -504,11 +507,14 @@ mod_launcher_harden() {
     fi
     require_root
     have luna-send || { warn "launcher: luna-send missing"; return 1; }
-    _mod_launcher_settings_harden
-    _mod_launcher_apps_harden
-    _mod_launcher_pushlist_harden
-    _mod_launcher_layout_harden
+    launcher_rc=0
+    _mod_launcher_settings_harden || launcher_rc=1
+    _mod_launcher_apps_harden || launcher_rc=1
+    _mod_launcher_pushlist_harden || launcher_rc=1
+    _mod_launcher_layout_harden || launcher_rc=1
+    oyg_option_save OYG_LAUNCHER_KEEP launcher.keep
     oyg_dry || state_put launcher.applied 1
+    return $launcher_rc
 }
 
 _mod_launcher_settings_restore() {
@@ -543,6 +549,9 @@ _mod_launcher_apps_restore() {
             printf 'DRY-RUN: unhideLaunchPoint %s\n' "$lp"
         elif _mod_launcher_lp unhideLaunchPoint "$lp"; then
             ok "launcher: unhid $lp"
+        elif [ "$(printf '%s\n' "$_lp_reply" | oyg_jget errorText)" = "Invalid launchpoint ID" ]; then
+            # LG's answer once the app behind the launch point is gone.
+            ok "launcher: $lp no longer exists (its app is gone) — nothing to unhide"
         else
             warn "launcher: unhideLaunchPoint $lp failed"
             left_lp="$left_lp $lp"
@@ -622,6 +631,7 @@ mod_launcher_restore() {
     _mod_launcher_settings_restore || launcher_rc=1
     state_drop launcher.applied
     state_drop launcher.wallpaper
+    state_drop launcher.keep
     return $launcher_rc
 }
 
