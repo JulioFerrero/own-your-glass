@@ -27,6 +27,7 @@ RESOLVER="$OYG_HERE/dnssink.js"
 WATCHDOG="$OYG_HERE/watch-dns.sh"
 CONNMANCTL=/usr/bin/connmanctl
 VARIANT_C_LAUNCHER=/etc/systemd/system/scripts/connman.sh
+ROLLBACK_C="$OYG_HERE/rollback-c.sh"
 
 DNS_BIND=${OYG_DNS_BIND:-$(oyg_dns_bind)}
 DNS_PORT=53
@@ -409,7 +410,33 @@ cmd_revert() {
     fi
     state_drop dns.applied
     state_drop dns.upstream
+    # Under Variant C connmand has no DNS proxy and LG's daemons ask
+    # 127.0.0.1:53 themselves: with no sink there, only the stock connmand
+    # answers them.
+    oyg_pid_runs "$STATE_PID" dnssink >/dev/null || _undo_variant_c || rv=1
     return $rv
+}
+
+# Once the sink has let go of 127.0.0.1:53: finding the port taken, the stock
+# connmand's proxy fell back to ::1, which does not answer on this TV, and
+# wrote "nameserver ::1": no DNS until a reboot (2026-10-26).
+_undo_variant_c() {
+    oyg_mounted "$VARIANT_C_LAUNCHER" || return 0
+    _uv_n=0
+    while [ "$_uv_n" -lt 25 ] && grep -q ' 0100007F:0035 ' /proc/net/udp 2>/dev/null; do
+        oyg_nap 0.2
+        _uv_n=$((_uv_n + 1))
+    done
+    _uv_rb=$ROLLBACK_C
+    [ -r "$_uv_rb" ] || _uv_rb="$OYG_ROOT/rollback-c.sh"
+    [ -r "$_uv_rb" ] && ROLLBACK_NO_SINK=1 sh "$_uv_rb"
+    if oyg_mounted "$VARIANT_C_LAUNCHER"; then
+        warn "dns: Variant C still active (patched connman launcher mounted) — connmand stays proxy-less until reboot"
+        return 1
+    fi
+    # dns.bind exists only under Variant C; without it everything uses 127.0.0.2.
+    rm -f "$OYG_ROOT/dns.bind" "$OYG_ROOT/go-c.done" 2>/dev/null
+    ok "dns: Variant C undone (stock connman launcher restored)"
 }
 
 cmd_stop() {
@@ -436,27 +463,7 @@ cmd_stop() {
         ok "dns: no resolver pid file"
     fi
 
-    # Variant C goes last, once the sink has let go of 127.0.0.1:53: finding
-    # the port taken, the stock connmand's proxy fell back to ::1, which does
-    # not answer on this TV, and wrote "nameserver ::1": no DNS until a
-    # reboot (2026-10-26).
-    if oyg_mounted "$VARIANT_C_LAUNCHER"; then
-        n=0
-        while [ "$n" -lt 25 ] && grep -q ' 0100007F:0035 ' /proc/net/udp 2>/dev/null; do
-            oyg_nap 0.2
-            n=$((n + 1))
-        done
-        rb="$OYG_HERE/rollback-c.sh"
-        [ -r "$rb" ] || rb="$OYG_ROOT/rollback-c.sh"
-        [ -r "$rb" ] && ROLLBACK_NO_SINK=1 sh "$rb"
-        if oyg_mounted "$VARIANT_C_LAUNCHER"; then
-            warn "dns: Variant C still active (patched connman launcher mounted) — connmand stays proxy-less until reboot"
-            stop_rc=1
-        else
-            ok "dns: Variant C undone (stock connman launcher restored)"
-        fi
-    fi
-    # dns.bind exists only under Variant C; without it everything uses 127.0.0.2.
+    _undo_variant_c || stop_rc=1
     rm -f "$OYG_ROOT/dns.bind" "$OYG_ROOT/go-c.done" 2>/dev/null
 
     state_drop dns.applied

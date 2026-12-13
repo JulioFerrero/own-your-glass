@@ -323,3 +323,51 @@ test_the_upstream_fallback_outlives_a_start_without_it() {
     _write_resolv_src 192.0.2.1
     assert_contains "$(cat "$RESOLV_SRC")" "nameserver 192.0.2.1"
 }
+
+_sink_with() {
+    mkdir -p "$OYG_ROOT"
+    sink=$(t_sleeper)
+    _cmdline "$sink" node "$RESOLVER" "$@"
+    echo "$sink" >"$STATE_PID"
+}
+
+# A fake rollback-c.sh that records how it was called; Variant C counts as
+# mounted until it runs.
+_variant_c_on() {
+    mkdir -p "$OYG_ROOT"
+    ROLLBACK_C=$T_TMP/rollback-c.sh
+    printf '#!/bin/sh\necho "rollback NO_SINK=$ROLLBACK_NO_SINK" >>"%s/rolled"\n' "$T_TMP" >"$ROLLBACK_C"
+    oyg_mounted() { [ "$1" = "$VARIANT_C_LAUNCHER" ] && [ ! -e "$T_TMP/rolled" ]; }
+    : >"$OYG_ROOT/dns.bind"
+}
+
+# Under Variant C connmand runs with no DNS proxy, and LG's daemons ask
+# 127.0.0.1:53 themselves: with the sink gone, a revert alone (the watchdog's
+# last resort) left them with no DNS until a reboot.
+test_a_revert_with_no_sink_left_also_undoes_variant_c() {
+    _load_dns
+    _variant_c_on
+    cmd_revert >"$T_TMP/out" 2>&1
+    assert_eq "$(cat "$T_TMP/rolled" 2>/dev/null)" "rollback NO_SINK=1"
+    [ ! -e "$OYG_ROOT/dns.bind" ] || fail "dns.bind outlived Variant C"
+}
+
+test_a_revert_while_the_sink_runs_keeps_variant_c() {
+    _load_dns
+    _variant_c_on
+    _sink_with --bind 127.0.0.1
+    cmd_revert >"$T_TMP/out" 2>&1
+    [ ! -e "$T_TMP/rolled" ] || fail "revert undid Variant C under a running sink"
+    [ -e "$OYG_ROOT/dns.bind" ] || fail "revert dropped dns.bind under a running sink"
+}
+
+# stop reverts while the sink still holds 127.0.0.1:53, and undoes Variant C
+# once it has let go.
+test_stop_undoes_variant_c_once_the_sink_is_gone() {
+    _load_dns
+    _variant_c_on
+    _sink_with --bind 127.0.0.1
+    cmd_stop >"$T_TMP/out" 2>&1
+    assert_eq "$(cat "$T_TMP/rolled" 2>/dev/null)" "rollback NO_SINK=1"
+    ! t_alive "$sink" || fail "the sink still runs"
+}

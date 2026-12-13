@@ -281,7 +281,9 @@ different class of leak.
   (3 tries), and if it will not come back, reverts the override (umount)
   so the TV drops onto ConnMan's own resolv.conf — never left without DNS
   for long (lookups fail between the resolver dying and the watchdog's
-  next 15 s check). **Undoing C.**
+  next 15 s check). Under Variant C a revert with no sink left also undoes
+  C, because LG's daemons ask `127.0.0.1:53` themselves and only the stock
+  connmand answers there then. **Undoing C.**
   `dns.sh stop` (and therefore `oyg restore` / `uninstall.sh`) detects the
   C state and runs `scripts/rollback-c.sh` first — stock launcher back,
   connmand restarted with its proxy. **Audit trail.**
