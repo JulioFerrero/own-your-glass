@@ -91,15 +91,18 @@ _policy_rewrite() {
 _policy_tos_ids() {
     _t_ids=$(oyg_option OYG_TOS_IDS policy.eula.allow)
     _t_out=
+    _t_bad=
     set -f
     for _t_id in $_t_ids; do
         case $_t_id in
-            *[!A-Za-z0-9_.-]*) warn "policy: ignoring consent id '$_t_id' (letters, digits, . _ - only)" ;;
+            *[!A-Za-z0-9_.-]*) warn "policy: ignoring consent id '$_t_id' (letters, digits, . _ - only)"; _t_bad=1 ;;
             *) _t_out="${_t_out:+$_t_out }$_t_id" ;;
         esac
     done
     set +f
     printf '%s' "$_t_out"
+    # With every id rejected the list is empty, and empty declines them all.
+    [ -n "$_t_out" ] || [ -z "$_t_bad" ]
 }
 
 # Ids go into sed and grep patterns, where a "." would match any character.
@@ -708,7 +711,13 @@ mod_policy_harden() {
     require_root
     ensure_dirs
 
-    tos_ids=$(_policy_tos_ids)
+    if ! tos_ids=$(_policy_tos_ids); then
+        err "policy: no valid consent id in OYG_TOS_IDS — nothing changed"
+        # oyg marked policy wanted: with no list saved, the boot hook would
+        # decline every consent.
+        [ "$(state_get policy.applied)" = "1" ] || state_drop policy.wanted
+        return 1
+    fi
     state_put "policy.eula.allow" "$tos_ids"
     oyg_option_save OYG_POLICY_KEEP policy.keep
 

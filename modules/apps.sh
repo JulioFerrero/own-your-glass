@@ -284,6 +284,8 @@ mod_apps_restore() {
     fi
     [ -n "$created" ] && [ -d "$created" ] || state_drop "apps.dir_created"
 
+    # Kept after a failed revert, so a later Undo tries again.
+    [ "$rc" -eq 0 ] || return "$rc"
     for _a_key in path region backup curated.total curated.added curated.skipped \
         curated.skipped.list existing.kept applied; do
         state_drop "apps.$_a_key"

@@ -278,3 +278,18 @@ test_a_set_option_wins_over_what_was_saved() {
     OYG_T_OPT=c
     assert_eq "$(oyg_option OYG_T_OPT t.opt)" "c"
 }
+
+# ls -l output was split on spaces, so a path with a space lost its name.
+test_an_executable_path_with_a_space_is_still_found() {
+    load_lib
+    fake_proc 4331 "/opt/my apps/voiceinput_hidraw"
+    fake_proc 4332 "/usr/sbin/voiceinput_hidraw (deleted)"
+    assert_eq "$(oyg_pids_named voiceinput_hidraw | tr '\n' ' ')" "4331 4332 "
+}
+
+test_an_option_name_that_is_not_a_name_is_refused() {
+    as_root
+    load_lib
+    if oyg_option "x} ; touch $T_TMP/ran ; : \${x" t.opt 2>/dev/null; then fail "a bad name was accepted"; fi
+    [ ! -e "$T_TMP/ran" ] || fail "the name ran as shell code"
+}

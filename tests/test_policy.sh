@@ -183,3 +183,34 @@ test_status_does_not_fail_a_kept_ssap_port() {
     OYG_POLICY_KEEP=allowMobileDeviceAccess
     assert_eq "$(_policy_ssap_status)" ""
 }
+
+# Every id rejected left an empty list, and an empty list declines every consent.
+test_a_list_of_only_rejected_ids_changes_nothing() {
+    _policy_tv
+    before=$(cat "$POLICY_EULA")
+    OYG_TOS_IDS="foo/bar ref=1"
+    if mod_policy_harden >"$T_TMP/out" 2>&1; then fail "harden passed"; fi
+    assert_eq "$(cat "$POLICY_EULA")" "$before"
+    assert_eq "$(_sdx_status)" "S_TAG W S_VNG A S_ADG A S_PRG A S_SVC A "
+}
+
+# oyg marks the module wanted before it runs: the boot hook would then run it
+# with no list, which declines every consent.
+test_rejected_ids_on_a_first_harden_leave_nothing_for_the_boot_hook() {
+    _policy_tv
+    state_put policy.wanted 1
+    OYG_TOS_IDS="foo/bar"
+    mod_policy_harden >/dev/null 2>&1
+    assert_eq "$(state_get policy.wanted)" ""
+}
+
+test_rejected_ids_after_a_harden_keep_the_saved_list() {
+    _policy_tv
+    OYG_TOS_IDS="S_VNG"
+    mod_policy_harden >/dev/null 2>&1
+    state_put policy.wanted 1
+    OYG_TOS_IDS="foo/bar"
+    mod_policy_harden >/dev/null 2>&1
+    assert_eq "$(state_get policy.wanted)" "1"
+    assert_eq "$(state_get policy.eula.allow)" "S_VNG"
+}

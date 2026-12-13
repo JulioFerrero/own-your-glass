@@ -106,3 +106,15 @@ test_a_region_set_by_hand_is_used_as_given() {
     _harden_with_no_list
     _has_list EU.json
 }
+
+# A failed revert once dropped the record, so the next Undo had nothing to go on.
+test_a_failed_undo_keeps_the_record_for_the_next_one() {
+    _webos4
+    mod_apps_harden >/dev/null 2>&1
+    oyg_put_back() { return 1; }
+    if mod_apps_restore >/dev/null 2>&1; then fail "restore passed with the revert failing"; fi
+    assert_eq "$(state_get apps.applied)" "1"
+    load_lib
+    mod_apps_restore >/dev/null 2>&1 || fail "the second restore failed"
+    assert_eq "$(state_get apps.applied)" ""
+}

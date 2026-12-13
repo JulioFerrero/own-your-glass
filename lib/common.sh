@@ -100,7 +100,7 @@ state_drop() {
 # given (#16): a set option wins, even empty; an unset one reads back what
 # oyg_option_save kept.
 oyg_option() {
-    eval "_o_set=\${$1+1} _o_val=\${$1-}"
+    _oyg_option_read "$1" || return 1
     if [ -n "$_o_set" ]; then
         printf '%s\n' "$_o_val"
     else
@@ -109,8 +109,16 @@ oyg_option() {
 }
 
 oyg_option_save() {
-    eval "_o_set=\${$1+1} _o_val=\${$1-}"
+    _oyg_option_read "$1" || return 1
     [ -z "$_o_set" ] || state_put "$2" "$_o_val"
+}
+
+# eval runs whatever it is given: only a variable name gets that far.
+_oyg_option_read() {
+    case $1 in
+        "" | [0-9]* | *[!A-Za-z0-9_]*) err "not an option name: '$1'"; return 1 ;;
+    esac
+    eval "_o_set=\${$1+1} _o_val=\${$1-}"
 }
 
 oyg_list_add() {
@@ -287,11 +295,11 @@ oyg_pids_named() {
             pgrep -x -- "$1" 2>/dev/null
         fi
         ls -l "$OYG_PROC"/[0-9]*/exe 2>/dev/null | awk -v n="$1" '{
-            for (i = 2; i < NF; i++) if ($i == "->") {
-                t = $(i + 1); sub(/.*\//, "", t)
-                if (t == n) { p = $(i - 1); sub(/\/exe$/, "", p); sub(/.*\//, "", p); print p }
-                break
-            }
+            i = index($0, " -> ")
+            if (!i) next
+            t = substr($0, i + 4); sub(/ \(deleted\)$/, "", t); sub(/.*\//, "", t)
+            if (t != n) next
+            p = substr($0, 1, i - 1); sub(/\/exe$/, "", p); sub(/.*\//, "", p); print p
         }'
     } | grep -E '^[0-9]+$' | sort -n -u
     return 0
