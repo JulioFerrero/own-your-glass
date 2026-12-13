@@ -1,26 +1,4 @@
 #!/bin/sh
-# oyg — own-your-glass (POSIX sh, runs on BusyBox sh on-device)
-#
-# Subcommands:
-#   oyg list
-#   oyg status
-#   oyg harden [--dry-run] [--only MODULE]
-#   oyg restore [--dry-run] [--only MODULE]
-#   oyg verify
-#
-# Environment:
-#   OYG_AGGRESSIVE=1          enable risky modules (services-extra, perms,
-#                             remoteone chmod)
-#   OYG_FORCE_UNSUPPORTED=1   harden on a webOS other than 3, 4 and 10+ (untested)
-#   OYG_NETWORK_BLOCK=1       opt in to the network module (four layers)
-#   OYG_NETWORK_STRICT=1      include STRICT section (ThinQ/voice/AI/LG)
-#   OYG_NETWORK_IPBLOCK=1     apply layer 3 (per-IP blackhole routes)
-#   OYG_DNS_OVERRIDE=1        rewrite /var/lib/misc/resolv.conf sinkhole
-#   OYG_DNS_RESOLVER=1        install on-device sinkhole resolver and hook
-#                             it in via a /etc/resolv.conf bind-mount (layer 4)
-#   OYG_LOG_INTERVAL=<secs>   logs module clear interval (default 60)
-#   OYG_DOMAINS_FILE=<path>   legacy override (unused; blocklists in etc/)
-
 set -u
 
 OYG_HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -67,6 +45,10 @@ Environment flags (read by individual modules):
                              (default = back to the toolkit's)
   OYG_LAUNCHER_KEEP="<id>"   app IDs the launcher module never hides
 
+  OYG_POLICY_KEEP, OYG_LAUNCHER_KEEP, OYG_LAUNCHER_TRIM, OYG_LOG_INTERVAL,
+  OYG_DNS_FALLBACK and OYG_TOS_IDS are saved when set, for the boot hook:
+  unset = as last applied, "" = back to the default; restore forgets them.
+
 Available modules:
   services   stop+kill contentminer/objectdetection/adoverlay/acr/remotediag (and iot-client/pushclient if OYG_AGGRESSIVE=1); also handles luna-launched LS2 services
   capture    neutralise /tmp/capture.rgb screen leak + vtCaptureTestSuite
@@ -88,7 +70,7 @@ all_modules() {
     done
 }
 
-list_modules() {
+cmd_list() {
     printf '%s\n' "Module      What it does"
     printf '%s\n' "-------     ------------------------------------------------"
     for m in $(all_modules); do
@@ -124,26 +106,22 @@ list_modules() {
 }
 
 load_module() {
-    m=$1
-    f="$MODULES_DIR/$m.sh"
-    if [ ! -f "$f" ]; then
-        err "no such module: $m"
+    _load_file="$MODULES_DIR/$1.sh"
+    if [ ! -f "$_load_file" ]; then
+        err "no such module: $1"
         return 1
     fi
-    # A syntax error in a sourced file ends the whole shell, so one module
-    # this shell cannot parse would stop a restore before the rest ran.
-    if ! sh -n "$f" 2>/dev/null; then
-        err "module $m does not parse under this shell — skipped: $(sh -n "$f" 2>&1 | head -n 1)"
+    # A sourced file that does not parse ends the whole shell: one broken
+    # module would stop a restore before the rest ran.
+    if ! sh -n "$_load_file" 2>/dev/null; then
+        err "module $1 does not parse under this shell — skipped: $(sh -n "$_load_file" 2>&1 | head -n 1)"
         return 1
     fi
-    . "$f"
+    . "$_load_file"
 }
 
-cmd_list() {
-    list_modules
-}
-
-# cmd_status [dry] — read-only: it never creates $OYG_ROOT or any file.
+# Read-only: never creates $OYG_ROOT or any file. Not forced to dry-run:
+# the modules would then report simulated state (every unit present).
 cmd_status() {
     OYG_DRY_RUN=${1:-0}
     export OYG_DRY_RUN
@@ -151,12 +129,8 @@ cmd_status() {
     for m in $(all_modules); do
         load_module "$m" || continue
         printf '[%s]\n' "$m"
-        func="mod_${m}_status"
-        if type "$func" >/dev/null 2>&1; then
-            # status functions are read-only queries. Do NOT force dry-run here:
-            # doing so makes them report simulated values (e.g. every systemd unit
-            # looks "present") instead of real device state.
-            "$func" || true
+        if have "mod_${m}_status"; then
+            "mod_${m}_status" || true
         else
             print_status N/A "no status fn"
         fi
@@ -164,58 +138,52 @@ cmd_status() {
 }
 
 run_modules() {
-    action=$1; only=$2; dry=$3
-    OYG_DRY_RUN=$dry
+    _run_action=$1
+    OYG_DRY_RUN=$3
     export OYG_DRY_RUN
-    if { [ "$action" = "harden" ] || [ "$action" = "restore" ]; } && [ "$dry" != "1" ]; then
-        require_root
-    fi
+    require_root
     # restore stays available everywhere: it is the way back.
-    if [ "$action" = "harden" ] && [ "$dry" != "1" ] && ! oyg_supported; then
+    if [ "$_run_action" = harden ] && ! oyg_dry && ! oyg_supported; then
         err "$OYG_UNSUPPORTED — not hardening this TV ('oyg restore' still works)"
         exit 1
     fi
     ensure_dirs
-    if { [ "$action" = "harden" ] || [ "$action" = "restore" ]; } && [ "$dry" != "1" ]; then
-        oyg_run_lock || exit 1
-    fi
+    oyg_dry || oyg_run_lock || exit 1
 
     mods=$(all_modules)
-    if [ -n "$only" ]; then
-        mods=$only
+    if [ -n "$2" ]; then
+        mods=$2
         found=0
         for m in $mods; do
-            if [ -f "$MODULES_DIR/$m.sh" ]; then
-                found=1
-            fi
+            [ -f "$MODULES_DIR/$m.sh" ] && found=1
         done
-        if [ "$found" = "0" ]; then
-            err "no such module: $only"
-            exit 1
-        fi
+        [ "$found" = 1 ] || { err "no such module: $2"; exit 1; }
     fi
 
-    rc=0
-    for m in $mods; do
-        load_module "$m" || { [ "$action" = "restore" ] && rc=1; continue; }
-        func="mod_${m}_${action}"
-        if type "$func" >/dev/null 2>&1; then
-            printf '\n== %s: %s ==\n' "$m" "$action"
-            # <module>.wanted is what the boot hook re-applies: set by
-            # harden, dropped by restore, so Undo survives a reboot.
-            [ "$dry" = "1" ] || [ "$action" != "harden" ] || state_put "$m.wanted" 1
-            if ! "$func"; then
-                warn "module $m returned non-zero"
-                # A failed restore is reported (exit 1): uninstall.sh then
-                # keeps the backups instead of deleting them.
-                [ "$action" = "restore" ] && rc=1
-            fi
-            [ "$dry" = "1" ] || [ "$action" != "restore" ] || state_drop "$m.wanted"
-        else
-            warn "module $m has no $action function"
+    # Module code runs in this shell and sets globals such as rc: what must
+    # survive a module call carries the _run_ prefix.
+    _run_rc=0
+    for _run_mod in $mods; do
+        if ! load_module "$_run_mod"; then
+            [ "$_run_action" = restore ] && _run_rc=1
+            continue
         fi
+        _run_func="mod_${_run_mod}_${_run_action}"
+        if ! have "$_run_func"; then
+            warn "module $_run_mod has no $_run_action function"
+            continue
+        fi
+        printf '\n== %s: %s ==\n' "$_run_mod" "$_run_action"
+        # The boot hook re-applies only <module>.wanted, so an Undo survives a reboot.
+        oyg_dry || [ "$_run_action" != harden ] || state_put "$_run_mod.wanted" 1
+        if ! "$_run_func"; then
+            warn "module $_run_mod returned non-zero"
+            # uninstall.sh keeps the backups when restore exits 1.
+            [ "$_run_action" = restore ] && _run_rc=1
+        fi
+        oyg_dry || [ "$_run_action" != restore ] || state_drop "$_run_mod.wanted"
     done
-    return $rc
+    return $_run_rc
 }
 
 cmd_verify() {
@@ -223,11 +191,9 @@ cmd_verify() {
     for m in $(all_modules); do
         load_module "$m" || continue
         out=$("mod_${m}_status" 2>&1 || true)
-        if printf '%s' "$out" | grep -Eq '^(FAIL|PARTIAL) '; then
-            bad=$((bad + 1))
-            printf '[%s] not fully applied:\n' "$m"
-            printf '%s\n' "$out"
-        fi
+        printf '%s' "$out" | grep -Eq '^(FAIL|PARTIAL) ' || continue
+        bad=$((bad + 1))
+        printf '[%s] not fully applied:\n%s\n' "$m" "$out"
     done
     if [ "$bad" -gt 0 ]; then
         err "verify: $bad module(s) not fully applied"

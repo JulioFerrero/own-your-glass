@@ -1,5 +1,4 @@
 #!/bin/sh
-# watch-wake.sh — on wake from standby: re-assert the DNS sinkhole, then re-run the debloat app pass.
 
 OYG_ROOT=${OYG_ROOT:-/var/lib/own-your-glass}
 OYG_HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -11,6 +10,7 @@ fi
 
 URI=luna://com.webos.service.tvpower/power/getPowerState
 FIFO="$OYG_ROOT/watchers/watch-wake.fifo"
+WAKE_LOG="$OYG_ROOT/wake.log"
 
 # luna-send writes into a FIFO rather than a pipe so its pid is known and
 # it dies with the watcher instead of holding the subscription open.
@@ -22,52 +22,50 @@ cleanup() {
 trap 'cleanup; exit 0' TERM INT HUP
 trap cleanup EXIT
 
-# Runs on each Active transition; both steps are idempotent.
+start_dns() {
+    sh "$OYG_HERE/dns.sh" start </dev/null >>"$WAKE_LOG" 2>&1
+}
+
+# Asks the upstream itself, never the default path: resolv.conf may still
+# name the dead sink. BusyBox 1.24 (webOS 3 and 4) rejects nslookup
+# options, hence the second call.
+link_up() {
+    ip route show default 2>/dev/null | grep -q '^default' || return 1
+    [ -z "$1" ] || ! have nslookup \
+        || nslookup -timeout=2 www.youtube.com "$1" >/dev/null 2>&1 \
+        || nslookup www.youtube.com "$1" >/dev/null 2>&1
+}
+
+wake_dns() {
+    up=$(state_get dns.upstream 2>/dev/null)
+    t0=$(date +%s)
+    link=0
+    while [ $(($(date +%s) - t0)) -lt 60 ]; do
+        link_up "$up" && { link=1; break; }
+        oyg_nap 2
+    done
+    # No link but a live sink: the override stays. dns.sh start would fail
+    # its lookup check and revert it, turning blocking off until the next
+    # wake or boot.
+    if [ "$link" = 0 ] && oyg_live_pid "$OYG_ROOT/dns.pid" >/dev/null; then
+        warn "watch-wake: no upstream DNS after 60 s and the resolver is running — override left as it is" >>"$WAKE_LOG" 2>&1
+        return 0
+    fi
+    start_dns && return 0
+    # The link may come up late.
+    warn "watch-wake: dns.sh start failed (try 1) — retrying in 45 s (see $OYG_ROOT/dns.log)" >>"$WAKE_LOG" 2>&1
+    sleep 45
+    start_dns
+}
+
 on_wake() {
-    # DNS first — puts the TV back on the internet after standby. dns.sh start
-    # revives the resolver, re-asserts the resolv.conf override, respawns the watchdog.
-    : >"$OYG_ROOT/wake.log" 2>/dev/null || true
+    : >"$WAKE_LOG" 2>/dev/null
     if [ "$(state_get network.dns_resolver 2>/dev/null)" = "1" ] \
         || [ "$(state_get dns.applied 2>/dev/null)" = "1" ]; then
-        up=$(state_get dns.upstream 2>/dev/null || true)
-        # Wait (about 60 s) for the link; probe the upstream directly, never the
-        # default path (resolv.conf may point at the dead sink). BusyBox 1.24
-        # (webOS 3 and 4) rejects nslookup options, hence the second call.
-        t0=$(date +%s)
-        link=0
-        while [ $(($(date +%s) - t0)) -lt 60 ]; do
-            if ip route show default 2>/dev/null | grep -q '^default' \
-                && { [ -z "$up" ] || ! have nslookup \
-                    || nslookup -timeout=2 www.youtube.com "$up" >/dev/null 2>&1 \
-                    || nslookup www.youtube.com "$up" >/dev/null 2>&1; }; then
-                link=1
-                break
-            fi
-            sleep 2 2>/dev/null || sleep 1
-        done
-        # Retry once after 45 s if the first start failed (link came up late).
-        i=0
-        # Link still down and the resolver process alive: leave the override as
-        # it is. dns.sh start checks a real lookup and reverts the override when
-        # that fails, which would turn blocking off until the next wake or boot.
-        rpid=$(cat "$OYG_ROOT/dns.pid" 2>/dev/null || true)
-        if [ "$link" = 0 ] && [ -n "$rpid" ] && kill -0 "$rpid" 2>/dev/null; then
-            warn "watch-wake: no upstream DNS after 60 s and the resolver is running — override left as it is" >>"$OYG_ROOT/wake.log" 2>&1
-            i=2
-        fi
-        while [ "$i" -lt 2 ]; do
-            if sh "$OYG_HERE/dns.sh" start </dev/null >>"$OYG_ROOT/wake.log" 2>&1; then
-                break
-            fi
-            i=$((i + 1))
-            if [ "$i" -lt 2 ]; then
-                warn "watch-wake: dns.sh start failed (try $i) — retrying in 45 s (see $OYG_ROOT/dns.log)" >>"$OYG_ROOT/wake.log" 2>&1
-                sleep 45 2>/dev/null || sleep 45
-            fi
-        done
+        wake_dns
     fi
     OYG_DEBLOAT_APPS_ONLY=1 "$OYG_ROOT/oyg" harden --only debloat \
-        </dev/null >>"$OYG_ROOT/wake.log" 2>&1
+        </dev/null >>"$WAKE_LOG" 2>&1
 }
 
 mkdir -p "$OYG_ROOT/watchers"
@@ -80,7 +78,7 @@ while :; do
     lpid=$!
     while IFS= read -r line; do
         # "processing" replies are steps inside a transition, not a settled state.
-        case "$line" in *'"processing"'*) continue ;; esac
+        case $line in *'"processing"'*) continue ;; esac
         state=$(printf '%s\n' "$line" | sed -n 's/.*"state": *"\([^"]*\)".*/\1/p')
         [ -n "$state" ] || continue
         if [ "$state" = Active ] && [ -n "$prev" ] && [ "$prev" != Active ]; then

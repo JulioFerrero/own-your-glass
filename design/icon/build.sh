@@ -1,8 +1,5 @@
 #!/bin/sh
-# build.sh — render the app icon and write app/icon.png (80x80),
-# app/largeIcon.png (130x130) and the README logo docs/images/logo.png
-# (512x512, rounded corners). Needs node, Google Chrome and ImageMagick.
-#
+# Needs node, Google Chrome and ImageMagick.
 # Usage: design/icon/build.sh [query]    default query: variant=crimson
 set -eu
 
@@ -17,9 +14,13 @@ OUT=$(mktemp -d)
 trap 'rm -rf "$OUT"' EXIT
 
 node "$HERE/render.mjs" "$OUT/master.png@${1:-variant=crimson}"
-# Downscale the 2048 master; a light unsharp keeps the bevels crisp at TV size.
-magick "$OUT/master.png" -filter Lanczos -resize 130x130 -unsharp 0x0.6+0.5+0 -alpha off -strip "$APP/largeIcon.png"
-magick "$OUT/master.png" -filter Lanczos -resize 80x80 -unsharp 0x0.6+0.6+0 -alpha off -strip "$APP/icon.png"
+
+# A light unsharp after the downscale keeps the bevels crisp at TV size.
+shrink() {
+    magick "$OUT/master.png" -filter Lanczos -resize "${1}x$1" -unsharp "0x0.6+$2+0" -alpha off -strip "$3"
+}
+shrink 130 0.5 "$APP/largeIcon.png"
+shrink 80 0.6 "$APP/icon.png"
 magick "$OUT/master.png" -filter Lanczos -resize 512x512 \
     \( -size 512x512 xc:none -draw "roundrectangle 0,0 511,511 92,92" \) \
     -compose DstIn -composite -strip "$IMAGES/logo.png"

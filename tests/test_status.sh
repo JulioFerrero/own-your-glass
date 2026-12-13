@@ -1,53 +1,68 @@
-# status and verify only read (see tests/tv.sh).
-
 # shellcheck source=tests/tv.sh
 . "$T_DIR/tv.sh"
 
-_use_tv() {
-    in_container || skip "needs a throwaway container"
-    OYG_ROOT=/var/lib/own-your-glass
-    export OYG_ROOT
-    tv_files "$@"
-}
-
 test_status_on_a_fresh_tv_changes_nothing() {
-    _use_tv fresh
+    use_tv fresh
     assert_oyg_changes_nothing status
 }
 
 test_status_on_a_hardened_tv_changes_nothing() {
-    _use_tv
+    use_tv
     assert_oyg_changes_nothing status
 }
 
 test_status_without_an_app_list_dir_changes_nothing() {
-    _use_tv
+    use_tv
     rm -rf /var/preferences/com.webos.applicationManager/blockedSystemAppList
     assert_oyg_changes_nothing status
 }
 
 test_verify_without_an_app_list_dir_changes_nothing() {
-    _use_tv
+    use_tv
     rm -rf /var/preferences/com.webos.applicationManager/blockedSystemAppList
     assert_oyg_changes_nothing verify
 }
 
 test_status_dry_run_changes_nothing() {
-    _use_tv fresh
+    use_tv fresh
     assert_oyg_changes_nothing status --dry-run
 }
 
 test_verify_changes_nothing() {
-    _use_tv fresh
+    use_tv fresh
     assert_oyg_changes_nothing verify
 }
 
 test_status_dry_run_flag_reaches_the_modules() {
-    _use_tv fresh
+    use_tv fresh
     device_stubs
     # shellcheck disable=SC2016 # $OYG_DRY_RUN belongs to the stub
     stub luna-send 'echo "dry=$OYG_DRY_RUN" >>"$T_CALLS"; echo "{\"returnValue\":true}"'
     sh "$OYG_SRC/oyg" status --dry-run >/dev/null 2>&1
     assert_not_contains "$(calls)" "dry=0"
     assert_contains "$(calls)" "dry=1"
+}
+
+# status-fast.sh reads the toolkit installed at its fixed root: this runs a
+# copy rooted in a test folder that links the source lib and modules.
+_status_fast() {
+    mkdir -p "$T_TMP/tk/scripts"
+    ln -s "$OYG_SRC/lib" "$T_TMP/tk/lib"
+    ln -s "$OYG_SRC/modules" "$T_TMP/tk/modules"
+    sed "s|^OYG_ROOT=.*|OYG_ROOT=$T_TMP/tk|" "$OYG_SRC/scripts/status-fast.sh" >"$T_TMP/tk/scripts/status-fast.sh"
+    sh "$T_TMP/tk/scripts/status-fast.sh" 2>/dev/null
+}
+
+test_fast_status_finds_debloat_services_by_their_process_names() {
+    fake_proc 4242 /usr/sbin/com.webos.service.mycar
+    fake_proc 4343 /usr/sbin/avahi-adaptor
+    out=$(_status_fast | grep '^DEBLOAT|')
+    assert_contains "$out" "DEBLOAT|WARN|still running:"
+    assert_contains "$out" " com.webos.service.mycar"
+    assert_contains "$out" " avahi-adaptor"
+}
+
+test_fast_status_still_checks_the_debloated_binaries() {
+    fake_proc 4242 /usr/sbin/uploadd
+    assert_contains "$(_status_fast | grep '^DEBLOAT|')" "DEBLOAT|WARN|still running: uploadd"
 }

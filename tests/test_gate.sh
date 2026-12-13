@@ -1,12 +1,9 @@
-# lib/common.sh oyg_supported: which firmware runs without testing mode.
-
 _firmware() {
     printf '{"webos_release": "%s"}\n' "$1" >"$T_TMP/os_info.json"
     OYG_OS_INFO=$T_TMP/os_info.json
     export OYG_OS_INFO
     stub node
-    # shellcheck source=lib/common.sh
-    . "$OYG_SRC/lib/common.sh"
+    load_lib
 }
 
 test_webos_10_is_supported() {

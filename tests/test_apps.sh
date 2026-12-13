@@ -1,12 +1,9 @@
-# apps module: which file hides apps, on webOS 4 and webOS 10.
 # Container only: apps count as present when /usr/palm/applications/<id> exists.
 
 PREFS=/var/preferences/com.webos.applicationManager
 
-# _tv <sam-strings> — a TV whose app manager binary mentions <sam-strings>,
-# with two curated apps installed and LG's own US block list.
 _tv() {
-    in_container || skip "needs a throwaway container"
+    container_only
     rm -rf "$PREFS" /usr/palm/applications "$T_TMP/sam"
     mkdir -p "$PREFS/blockedAppList" /usr/palm/applications/com.webos.app.adoverlay \
         /usr/palm/applications/com.webos.app.store-demo
@@ -14,13 +11,25 @@ _tv() {
     printf '%s\n' "$@" >"$T_TMP/sam"
     APPS_SAM=$T_TMP/sam
     export APPS_SAM
-    stub id 'echo 0'
+    as_root
     load_module apps
 }
 
-# webOS 4 (the 43UM7300's sam has blockedAppList, never blockedSystemAppList)
+# The 43UM7300's sam (webOS 4) has blockedAppList, never blockedSystemAppList.
 _webos4() { _tv "blockedAppList"; }
 _webos10() { _tv "blockedSystemAppList" "blockedAppList"; }
+
+_harden_with_no_list() {
+    _webos4
+    rm -rf "$PREFS/blockedAppList"
+    [ -z "${1:-}" ] || luna_says "$1"
+    load_module apps
+    mod_apps_harden >/dev/null 2>&1
+}
+
+_has_list() {
+    [ -f "$PREFS/blockedAppList/$1" ] || fail "$1 expected: $(ls "$PREFS/blockedAppList" 2>&1)"
+}
 
 test_webos4_hides_apps_in_the_list_sam_reads() {
     _webos4
@@ -74,41 +83,38 @@ test_without_sam_the_webos10_layout_is_kept() {
     [ -f "$PREFS/blockedSystemAppList/ESP.json" ] || fail "webOS 10 layout expected"
 }
 
-# webOS 3.9 (the 65UJ6300): sam reads blockedAppList, but the dir doesn't
-# exist yet. The new list must be named after the TV's country.
+# The 65UJ6300 (webOS 3.9): sam reads blockedAppList, but the folder does not
+# exist yet, and the new list must be named after the TV's country.
 test_a_new_list_is_named_after_the_tvs_country() {
-    _webos4
-    rm -rf "$PREFS/blockedAppList"
-    stub luna-send 'echo "{\"returnValue\":true,\"settings\":{\"smartServiceCountryCode3\":\"USA\"}}"'
-    load_module apps
-    mod_apps_harden >"$T_TMP/out" 2>&1
-    [ -f "$PREFS/blockedAppList/USA.json" ] || fail "USA.json expected: $(ls "$PREFS/blockedAppList" 2>&1)"
+    _harden_with_no_list '{"returnValue":true,"settings":{"smartServiceCountryCode3":"USA"}}'
+    _has_list USA.json
 }
 
 test_without_a_country_the_old_default_stays() {
-    _webos4
-    rm -rf "$PREFS/blockedAppList"
-    stub luna-send 'echo "{\"returnValue\":false}"'
-    load_module apps
-    mod_apps_harden >/dev/null 2>&1
-    [ -f "$PREFS/blockedAppList/ESP.json" ] || fail "ESP.json expected"
+    _harden_with_no_list '{"returnValue":false}'
+    _has_list ESP.json
 }
 
 test_a_country_code_that_is_not_one_falls_back_to_esp() {
-    _webos4
-    rm -rf "$PREFS/blockedAppList"
-    stub luna-send 'echo "{\"returnValue\":true,\"settings\":{\"smartServiceCountryCode3\":null}}"'
-    load_module apps
-    mod_apps_harden >/dev/null 2>&1
-    [ -f "$PREFS/blockedAppList/ESP.json" ] || fail "ESP.json expected: $(ls "$PREFS/blockedAppList" 2>&1)"
+    _harden_with_no_list '{"returnValue":true,"settings":{"smartServiceCountryCode3":null}}'
+    _has_list ESP.json
 }
 
 test_a_region_set_by_hand_is_used_as_given() {
-    _webos4
-    rm -rf "$PREFS/blockedAppList"
     OYG_APPS_REGION=EU
     export OYG_APPS_REGION
-    load_module apps
+    _harden_with_no_list
+    _has_list EU.json
+}
+
+# A failed revert once dropped the record, so the next Undo had nothing to go on.
+test_a_failed_undo_keeps_the_record_for_the_next_one() {
+    _webos4
     mod_apps_harden >/dev/null 2>&1
-    [ -f "$PREFS/blockedAppList/EU.json" ] || fail "EU.json expected: $(ls "$PREFS/blockedAppList" 2>&1)"
+    oyg_put_back() { return 1; }
+    if mod_apps_restore >/dev/null 2>&1; then fail "restore passed with the revert failing"; fi
+    assert_eq "$(state_get apps.applied)" "1"
+    load_lib
+    mod_apps_restore >/dev/null 2>&1 || fail "the second restore failed"
+    assert_eq "$(state_get apps.applied)" ""
 }

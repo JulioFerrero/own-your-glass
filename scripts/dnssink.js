@@ -1,27 +1,7 @@
 #!/usr/bin/env node
-// dnssink.js — on-device DNS sinkhole resolver (Node.js, no modules).
-//
-// Listens on 127.0.0.2:53 (UDP + TCP) on a rooted LG webOS TV and answers
-// queries for the blocklisted names with a sinkhole (0.0.0.0 for A, :: for
-// AAAA, NXDOMAIN otherwise); everything else is forwarded to the upstream
-// resolver dns.sh discovered, and the reply is relayed byte-for-byte with
-// the client's transaction ID. The blocklist is /var/lib/own-your-glass/hosts
-// (written by modules/network.sh from etc/blocklist-*.txt), mtime-watched,
-// so `oyg harden --only network` is picked up without a restart.
-//
-// Why Node: every webOS TV ships it (LG lists Node 0.12 on webOS 3.x/4.x,
-// 8.12 on 5/6, 12 on 22/23, 16 on 24/25, 20 on 26); python3 is missing on
-// older firmware. So this file is ES5 only: no let/const, arrow functions,
-// template strings, Map/Set or Buffer.from, which Node 0.12 lacks.
-//
-// Why on-device, why 127.0.0.2:53, and why resolv.conf is bind-mounted
-// rather than ConnMan reconfigured: see docs/FINDINGS.md (F14g, F44) and the
-// post-mortem in scripts/dns.sh. This was a port of dnssink.py; behaviour,
-// flags and log lines are the same.
-//
-// Robustness: malformed packets are counted and dropped, never crashed on.
-// TCP connections are closed 5 s after they open. SIGTERM closes both
-// sockets and prints the counters.
+// ES5 only: LG ships Node 0.12 on webOS 3/4, which has no let/const, arrow
+// functions, template strings, Map/Set or Buffer.from.
+// Why 127.0.0.2 and a bind-mounted resolv.conf: docs/FINDINGS.md F14g, F44.
 
 'use strict';
 
@@ -36,11 +16,26 @@ var DEFAULT_BIND = '127.0.0.2';
 var DEFAULT_PORT = 53;
 var DEFAULT_LOG = '/var/lib/own-your-glass/dns-audit.log';
 var DEFAULT_UPSTREAM_TIMEOUT = 2.5;
-var TCP_IDLE_TIMEOUT = 5.0;
+var UPSTREAM_PORT = 53;
+var UPSTREAM_TRIES = 2;
+var TCP_CONN_LIFETIME = 5.0;
+var PROBE_NAME = 'es.nextlgsdp.com';
+var PROBE_TXN = 0xabcd;
 var QTYPE_A = 1;
 var QTYPE_AAAA = 28;
 var QCLASS_IN = 1;
+var FLAGS_QUERY = 0x0100;
+var FLAGS_NOERROR = 0x8180;
+var FLAGS_SERVFAIL = 0x8182;
+var FLAGS_NXDOMAIN = 0x8183;
+var SINK_TTL = 30;
 
+var SINK = {};
+SINK[QTYPE_A] = { size: 4, text: '0.0.0.0' };
+SINK[QTYPE_AAAA] = { size: 16, text: '::' };
+
+// Buffer.alloc and a working Buffer.from arrived together (Node 4.5/5.10);
+// before that only new Buffer, which newer Node warns about.
 function alloc(n) {
     if (Buffer.alloc) return Buffer.alloc(n);
     var b = new Buffer(n);
@@ -48,8 +43,6 @@ function alloc(n) {
     return b;
 }
 
-// Buffer.alloc and a working Buffer.from arrived together (Node 4.5/5.10);
-// before that, new Buffer, which newer Node warns about.
 function ascii(str) {
     return Buffer.alloc ? Buffer.from(str, 'ascii') : new Buffer(str, 'ascii');
 }
@@ -70,36 +63,45 @@ function now() {
 function out(line) { process.stdout.write(line + '\n'); }
 function errline(line) { process.stderr.write(line + '\n'); }
 
-// --- the blocklist -----------------------------------------------------------
+function canon(name) { return name.replace(/\.+$/, '').toLowerCase(); }
 
-// HostsRules: suffix rules from the hosts file. "0.0.0.0 x.com" and
-// "::1 x.com" lines block x.com and every name under it; localhost is never
-// matched (blackholing it would cut the box's own loopback traffic).
+// Blackholing localhost would cut the TV's own loopback traffic.
+function isLocalhost(name) { return name === 'localhost' || /\.localhost$/.test(name); }
+
+function udpSocket(addr) {
+    return dgram.createSocket(addr.indexOf(':') >= 0 ? 'udp6' : 'udp4');
+}
+
+// "0.0.0.0 x.com" and "::1 x.com" block x.com and every name under it.
 function HostsRules(file) {
     this.file = file;
-    this.mtime = 0;
-    this.rules = {};
-    this.count = 0;
+    this.clear();
     this.reload();
 }
 
+HostsRules.prototype.clear = function () {
+    this.mtime = 0;
+    this.rules = {};
+    this.count = 0;
+};
+
 HostsRules.prototype.reload = function () {
-    var rules = {}, count = 0, text;
+    var text;
     try {
         text = fs.readFileSync(this.file, 'ascii');
     } catch (e) {
         if (e.code !== 'ENOENT') errline(PROG + ': cannot read ' + this.file + ': ' + e.message);
-        this.mtime = 0; this.rules = {}; this.count = 0;
+        this.clear();
         return;
     }
-    var lines = text.split('\n');
+    var rules = {}, count = 0, lines = text.split('\n');
     for (var i = 0; i < lines.length; i++) {
         var parts = lines[i].replace(/^\s+|\s+$/g, '').split(/\s+/);
-        if (parts.length < 2) continue;
-        if (parts[0] !== '0.0.0.0' && parts[0] !== '::1') continue;
-        var name = parts[1].replace(/\.+$/, '').toLowerCase();
-        if (!name || name === 'localhost' || /\.localhost$/.test(name)) continue;
-        if (!rules.hasOwnProperty(name)) { rules[name] = true; count++; }
+        if (parts.length < 2 || (parts[0] !== '0.0.0.0' && parts[0] !== '::1')) continue;
+        var name = canon(parts[1]);
+        if (!name || isLocalhost(name) || rules.hasOwnProperty(name)) continue;
+        rules[name] = true;
+        count++;
     }
     this.rules = rules;
     this.count = count;
@@ -107,35 +109,28 @@ HostsRules.prototype.reload = function () {
 };
 
 HostsRules.prototype.refreshIfChanged = function () {
-    var mt;
+    var mtime;
     try {
-        mt = fs.statSync(this.file).mtime.getTime();
+        mtime = fs.statSync(this.file).mtime.getTime();
     } catch (e) {
-        if (e.code === 'ENOENT' && (this.mtime !== 0 || this.count)) {
-            this.mtime = 0; this.rules = {}; this.count = 0;
-            return true;
-        }
-        return false;
+        if (e.code === 'ENOENT') this.clear();
+        return;
     }
-    if (mt !== this.mtime) { this.reload(); return true; }
-    return false;
+    if (mtime !== this.mtime) this.reload();
 };
 
 HostsRules.prototype.matches = function (qname) {
-    if (!qname) return false;
-    var labels = qname.replace(/\.+$/, '').toLowerCase().split('.');
-    if (!labels.length || labels[labels.length - 1] === '') return false;
-    if (labels[labels.length - 1] === 'localhost') return false;
+    var name = canon(qname || '');
+    if (!name || isLocalhost(name)) return false;
+    var labels = name.split('.');
     for (var i = labels.length - 1; i >= 0; i--) {
         if (this.rules.hasOwnProperty(labels.slice(i).join('.'))) return true;
     }
     return false;
 };
 
-// --- DNS wire format ---------------------------------------------------------
-
-// parseName(buf, off) -> [name or null, offset after the name]. Follows
-// compression pointers backwards only, so a looping packet cannot hang us.
+// Compression pointers are followed backwards only, so a looping packet
+// cannot hang the parser.
 function parseName(buf, off) {
     var labels = [], cur = off, end = -1, jumped = false;
     while (cur < buf.length) {
@@ -158,20 +153,17 @@ function parseName(buf, off) {
     return [labels.join('.').replace(/\.+$/, ''), end];
 }
 
-// parseQuery(buf) -> {name, qtype, qclass} for a query, else null.
 function parseQuery(buf) {
     if (buf.length < 12) return null;
-    var flags = buf.readUInt16BE(2);
     if (buf.readUInt16BE(4) < 1) return null;
-    if ((flags >> 15) & 1) return null;
+    if ((buf.readUInt16BE(2) >> 15) & 1) return null;
     var r = parseName(buf, 12);
-    if (r[0] === null) return null;
-    if (r[1] + 4 > buf.length) return null;
+    if (r[0] === null || r[1] + 4 > buf.length) return null;
     return { name: r[0], qtype: buf.readUInt16BE(r[1]), qclass: buf.readUInt16BE(r[1] + 2) };
 }
 
 function encodeName(qname) {
-    var parts = qname.replace(/\.+$/, '').split('.'), bufs = [];
+    var name = qname.replace(/\.+$/, ''), parts = name ? name.split('.') : [], bufs = [];
     for (var i = 0; i < parts.length; i++) {
         var b = ascii(parts[i]);
         if (b.length > 63) b = b.slice(0, 63);
@@ -195,23 +187,21 @@ function question(qname, qtype) {
     return Buffer.concat([encodeName(qname), tail]);
 }
 
-// buildBlocked -> [reply, hadAnswer]: 0.0.0.0 for A, :: for AAAA (TTL 30),
-// NXDOMAIN for any other type.
-function buildBlocked(qname, qtype, txn) {
-    var size = qtype === QTYPE_A ? 4 : (qtype === QTYPE_AAAA ? 16 : 0);
-    if (!size) return [Buffer.concat([header(txn, 0x8183, 1, 0), question(qname, qtype)]), false];
-    var rr = alloc(10 + size);
+function blockedReply(txn, qname, qtype) {
+    var sink = SINK[qtype], q = question(qname, qtype);
+    if (!sink) return Buffer.concat([header(txn, FLAGS_NXDOMAIN, 1, 0), q]);
+    var rr = alloc(10 + sink.size);
     rr.writeUInt16BE(qtype, 0); rr.writeUInt16BE(QCLASS_IN, 2);
-    rr.writeUInt32BE(30, 4); rr.writeUInt16BE(size, 8);
-    return [Buffer.concat([header(txn, 0x8180, 1, 1), question(qname, qtype), encodeName(qname), rr]), true];
+    rr.writeUInt32BE(SINK_TTL, 4); rr.writeUInt16BE(sink.size, 8);
+    return Buffer.concat([header(txn, FLAGS_NOERROR, 1, 1), q, encodeName(qname), rr]);
 }
 
-function buildServfail(txn, qname, qtype) {
-    return Buffer.concat([header(txn, 0x8182, 1, 0), question(qname || '', qtype || QTYPE_A)]);
+function servfailReply(txn, qname, qtype) {
+    return Buffer.concat([header(txn, FLAGS_SERVFAIL, 1, 0), question(qname || '', qtype || QTYPE_A)]);
 }
 
-// retxn: the reply with the current query's transaction ID (cached replies
-// carry the ID of the query that filled the cache; clients drop a mismatch).
+// Cached replies carry the ID of the query that filled the cache, and
+// clients drop a reply whose ID does not match.
 function retxn(buf, txn) {
     if (buf.length < 2 || buf.readUInt16BE(0) === txn) return buf;
     var b = alloc(buf.length);
@@ -226,64 +216,65 @@ function frame(buf) {
     return Buffer.concat([l, buf]);
 }
 
-// --- upstream ----------------------------------------------------------------
+// Returns 0 until buf holds a whole length-prefixed message.
+function frameEnd(buf) {
+    if (buf.length < 2) return 0;
+    var end = 2 + buf.readUInt16BE(0);
+    return buf.length >= end ? end : 0;
+}
 
-function forwardUdp(upstream, port, payload, timeout, cb) {
-    var done = false, sock;
-    function finish(r) {
+function oneShot(timeout, cleanup, cb) {
+    var done = false;
+    var timer = setTimeout(function () { finish(null); }, timeout * 1000);
+    function finish(reply) {
         if (done) return;
         done = true;
         clearTimeout(timer);
-        try { sock.close(); } catch (e) { /* closed */ }
-        cb(r);
+        cleanup();
+        cb(reply);
     }
+    return finish;
+}
+
+function forwardUdp(upstream, port, payload, timeout, cb) {
+    var sock;
     try {
-        sock = dgram.createSocket(upstream.indexOf(':') >= 0 ? 'udp6' : 'udp4');
+        sock = udpSocket(upstream);
     } catch (e) {
         return cb(null);
     }
-    var timer = setTimeout(function () { finish(null); }, timeout * 1000);
+    var finish = oneShot(timeout, function () {
+        try { sock.close(); } catch (e) { /* already closed */ }
+    }, cb);
     sock.on('error', function () { finish(null); });
     sock.on('message', function (msg) { finish(msg); });
     sock.send(payload, 0, payload.length, port, upstream, function (e) { if (e) finish(null); });
 }
 
 function forwardTcp(upstream, port, payload, timeout, cb) {
-    var done = false, chunks = [], have = 0;
-    var sock = net.connect(port, upstream);
-    function finish(r) {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        sock.destroy();
-        cb(r);
-    }
-    var timer = setTimeout(function () { finish(null); }, timeout * 1000);
+    var sock = net.connect(port, upstream), chunks = [], have = 0;
+    var finish = oneShot(timeout, function () { sock.destroy(); }, cb);
     sock.on('error', function () { finish(null); });
     sock.on('close', function () { finish(null); });
     sock.on('connect', function () { sock.write(frame(payload)); });
     sock.on('data', function (d) {
         chunks.push(d); have += d.length;
-        var all = Buffer.concat(chunks, have);
-        if (all.length >= 2 && all.length >= 2 + all.readUInt16BE(0)) {
-            finish(all.slice(2, 2 + all.readUInt16BE(0)));
-        }
+        var all = Buffer.concat(chunks, have), end = frameEnd(all);
+        if (end) finish(all.slice(2, end));
     });
 }
-
-// --- cache -------------------------------------------------------------------
 
 function Cache(maxEntries, ttl) {
     this.max = maxEntries;
     this.ttl = ttl;
+    this.off = ttl <= 0 || maxEntries <= 0;
     this.data = {};
     this.keys = [];
 }
 
 Cache.prototype.get = function (key) {
-    if (this.ttl <= 0 || this.max <= 0) return null;
-    var e = this.data.hasOwnProperty(key) ? this.data[key] : null;
-    if (!e) return null;
+    if (this.off || !this.data.hasOwnProperty(key)) return null;
+    var e = this.data[key];
     if (e.expires <= now()) { this.drop(key); return null; }
     return e.payload;
 };
@@ -296,14 +287,12 @@ Cache.prototype.drop = function (key) {
 };
 
 Cache.prototype.put = function (key, payload) {
-    if (this.ttl <= 0 || this.max <= 0) return;
+    if (this.off) return;
     if (this.data.hasOwnProperty(key)) this.drop(key);
     else if (this.keys.length >= this.max) this.drop(this.keys[0]);
     this.data[key] = { payload: payload, expires: now() + this.ttl };
     this.keys.push(key);
 };
-
-// --- the resolver ------------------------------------------------------------
 
 function Resolver(opts, rules, auditFd, cache) {
     this.o = opts;
@@ -322,47 +311,42 @@ Resolver.prototype.log = function (line) {
     try { fs.writeSync(this.auditFd, line + '\n'); } catch (e) { /* disk full */ }
 };
 
-// handle(payload, client, send): answer one query. send(reply) delivers it
-// over the transport the query came in on.
 Resolver.prototype.handle = function (payload, client, proto, send) {
     var self = this, c = this.counts;
     c.q++;
     if (proto === 'udp') c.udp_pkts++; else c.tcp_pkts++;
-    if (payload.length < 12) { c.parse_skip++; return; }
-    var txn = payload.readUInt16BE(0);
     var q = parseQuery(payload);
     if (!q) { c.parse_skip++; return; }
+    var txn = payload.readUInt16BE(0);
     this.rules.refreshIfChanged();
-    var key = q.name ? q.name.toLowerCase() + '|' + q.qtype : null;
-    if (key !== null) {
-        var cached = this.cache.get(key);
-        if (cached) { c.cache_hit++; send(retxn(cached, txn)); return; }
-    }
+    var key = q.name ? canon(q.name) + '|' + q.qtype : null;
+    var cached = key && this.cache.get(key);
+    if (cached) { c.cache_hit++; send(retxn(cached, txn)); return; }
+
     if (this.rules.matches(q.name)) {
-        var r = buildBlocked(q.name, q.qtype, txn);
-        if (r[1]) c.block++;
-        this.log(ts() + '  BLOCK  ' + (q.name || '<root>') + '  ' +
-            (q.qtype === QTYPE_A ? '0.0.0.0' : (q.qtype === QTYPE_AAAA ? '::' : 'NXDOMAIN')) +
+        var sink = SINK[q.qtype], reply = blockedReply(txn, q.name, q.qtype);
+        if (sink) c.block++;
+        this.log(ts() + '  BLOCK  ' + q.name + '  ' + (sink ? sink.text : 'NXDOMAIN') +
             '  qtype=' + q.qtype + ' from=' + client + ' proto=' + proto);
-        if (key !== null) this.cache.put(key, r[0]);
-        send(r[0]);
+        this.cache.put(key, reply);
+        send(reply);
         return;
     }
-    var fwd = proto === 'udp' ? forwardUdp : forwardTcp;
-    var attempt = 0;
-    (function tryOnce() {
-        attempt++;
-        fwd(self.o.upstream, 53, payload, self.o.upstreamTimeout, function (resp) {
+
+    var ask = proto === 'udp' ? forwardUdp : forwardTcp, tries = 0;
+    (function tryUpstream() {
+        tries++;
+        ask(self.o.upstream, UPSTREAM_PORT, payload, self.o.upstreamTimeout, function (resp) {
             if (resp) {
                 resp = retxn(resp, txn);
                 c.forward++;
-                if (key !== null) self.cache.put(key, resp);
+                if (key) self.cache.put(key, resp);
                 send(resp);
-            } else if (attempt < 2) {
-                tryOnce();
+            } else if (tries < UPSTREAM_TRIES) {
+                tryUpstream();
             } else {
                 c.fwd_fail++;
-                send(buildServfail(txn, q.name || '', q.qtype || QTYPE_A));
+                send(servfailReply(txn, q.name, q.qtype));
             }
         });
     })();
@@ -370,15 +354,14 @@ Resolver.prototype.handle = function (payload, client, proto, send) {
 
 Resolver.prototype.start = function (ready, fail) {
     var self = this, o = this.o, up = false;
-    // Errors before both sockets listen are bind failures, fatal; later ones
-    // are one bad packet or client and are only logged.
+    // Until both sockets listen, an error is a failed bind and fatal.
     function onError(what) {
         return function (e) {
             if (!up) fail('bind(' + o.bind + ':' + o.port + ' ' + what + ') failed: ' + e.message);
             else errline(PROG + ': ' + what + ' error: ' + e.message);
         };
     }
-    var udp = dgram.createSocket(o.bind.indexOf(':') >= 0 ? 'udp6' : 'udp4');
+    var udp = udpSocket(o.bind);
     udp.on('error', onError('UDP'));
     udp.on('message', function (msg, rinfo) {
         try {
@@ -402,18 +385,18 @@ Resolver.prototype.start = function (ready, fail) {
     });
 };
 
-// One TCP connection: length-prefixed queries until 5 s after it opened.
 Resolver.prototype.serveTcp = function (conn) {
     var self = this, buf = alloc(0), client = conn.remoteAddress || '?';
     this.counts.tcp_conn++;
-    var timer = setTimeout(function () { conn.destroy(); }, TCP_IDLE_TIMEOUT * 1000);
+    var timer = setTimeout(function () { conn.destroy(); }, TCP_CONN_LIFETIME * 1000);
     conn.on('error', function () { /* reset by peer */ });
     conn.on('close', function () { clearTimeout(timer); });
     conn.on('data', function (d) {
+        var end;
         buf = Buffer.concat([buf, d]);
-        while (buf.length >= 2 && buf.length >= 2 + buf.readUInt16BE(0)) {
-            var n = buf.readUInt16BE(0), payload = buf.slice(2, 2 + n);
-            buf = buf.slice(2 + n);
+        while ((end = frameEnd(buf))) {
+            var payload = buf.slice(2, end);
+            buf = buf.slice(end);
             try {
                 self.handle(payload, client, 'tcp', function (reply) {
                     if (!conn.destroyed) conn.write(frame(reply));
@@ -430,28 +413,22 @@ Resolver.prototype.stop = function () {
     try { if (this.tcp) this.tcp.close(); } catch (e2) { /* closed */ }
 };
 
-// --- the watchdog's probe ---------------------------------------------------
-
-// probe(addr, port, name): exit 0 if a DNS reply with our transaction ID
-// comes back within 2 s, else 1. Any reply counts (a blocked name answers
-// 0.0.0.0). In this file, not `node -e`: on Node 0.12 a datagram sent from
-// an -e script never arrived (seen in an i386 container).
+// Any reply counts: a blocked name still answers. Run from this file, not
+// `node -e`: on Node 0.12 a datagram sent from an -e script never arrived.
 function probe(addr, port, name) {
-    var q = Buffer.concat([header(0xabcd, 0x0100, 1, 0), question(name, QTYPE_A)]);
-    var s = dgram.createSocket(addr.indexOf(':') >= 0 ? 'udp6' : 'udp4');
+    var q = Buffer.concat([header(PROBE_TXN, FLAGS_QUERY, 1, 0), question(name, QTYPE_A)]);
+    var s = udpSocket(addr);
     setTimeout(function () { process.exit(1); }, 2000);
     s.on('error', function () { process.exit(1); });
-    s.on('message', function (m) { process.exit(m.length >= 12 && m.readUInt16BE(0) === 0xabcd ? 0 : 1); });
+    s.on('message', function (m) { process.exit(m.length >= 12 && m.readUInt16BE(0) === PROBE_TXN ? 0 : 1); });
     s.send(q, 0, q.length, port, addr);
 }
-
-// --- main --------------------------------------------------------------------
 
 function parseArgs(argv) {
     var env = process.env;
     var o = {
         bind: env.OYG_DNS_BIND || DEFAULT_BIND,
-        port: parseInt(env.OYG_DNS_PORT || DEFAULT_PORT, 10),
+        port: env.OYG_DNS_PORT || DEFAULT_PORT,
         upstream: env.OYG_DNS_UPSTREAM || '',
         hosts: env.OYG_HOSTS_FILE || DEFAULT_HOSTS,
         audit: env.OYG_DNS_AUDIT || DEFAULT_LOG,
@@ -480,26 +457,30 @@ function parseArgs(argv) {
     o.upstreamTimeout = parseFloat(o.upstreamTimeout);
     o.cacheSize = parseInt(o.cacheSize, 10);
     o.cacheTtl = parseInt(o.cacheTtl, 10);
+    if (isNaN(o.port)) { errline(PROG + ': --port needs a number'); process.exit(2); }
+    if (isNaN(o.cacheSize)) { errline(PROG + ': --cache-size needs a number'); process.exit(2); }
+    if (isNaN(o.cacheTtl)) { errline(PROG + ': --cache-ttl needs a number'); process.exit(2); }
     return o;
 }
 
-function main() {
-    if (process.argv[2] === '--probe') {
-        return probe(process.argv[3] || DEFAULT_BIND, parseInt(process.argv[4] || DEFAULT_PORT, 10),
-                     process.argv[5] || 'es.nextlgsdp.com');
-    }
-    var o = parseArgs(process.argv.slice(2));
-    var auditFd = null;
+function openAudit(file) {
     try {
-        var dir = path.dirname(o.audit);
-        try { fs.mkdirSync(dir); } catch (e) { /* exists */ }
-        auditFd = fs.openSync(o.audit, 'a');
+        try { fs.mkdirSync(path.dirname(file)); } catch (e) { /* exists */ }
+        return fs.openSync(file, 'a');
     } catch (e2) {
-        errline(PROG + ': cannot open audit log ' + o.audit + ': ' + e2.message);
-        auditFd = null;
+        errline(PROG + ': cannot open audit log ' + file + ': ' + e2.message);
+        return null;
     }
+}
+
+function main() {
+    var argv = process.argv;
+    if (argv[2] === '--probe') {
+        return probe(argv[3] || DEFAULT_BIND, parseInt(argv[4] || DEFAULT_PORT, 10), argv[5] || PROBE_NAME);
+    }
+    var o = parseArgs(argv.slice(2));
+    var auditFd = openAudit(o.audit);
     if (!o.upstream) {
-        // dns.sh discovers the upstream and passes it; one implementation.
         errline(PROG + ': no --upstream given (dns.sh always supplies it; manual runs: --upstream <ip>)');
         process.exit(2);
     }

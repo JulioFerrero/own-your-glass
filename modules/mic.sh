@@ -1,52 +1,24 @@
 OYG_MOD_MIC=1
 
-# mic.sh — neutralise the microphone capture path at the device-node level.
-# amixer was a dead end on this hardware: the writable capture control is
-# driver-owned and returns "Operation not permitted" when closed (F8). We
-# bind-mount /dev/null over each capture PCM node (/dev/snd/pcmC<card>D<dev>c)
-# so open() gets ENXIO and arecord yields 0 bytes; nodes are enumerated
-# dynamically (walk /dev/snd + cross-check /proc/asound/pcm).
-# Playback & loopback nodes (NEVER touched): pcmC0D0p … pcmC0D7p,
-# pcmC0D10c (BT audio source / A2DP), pcmC0D14c (WOWCAST soundbar loopback).
-# Details, verification history and findings: docs/FINDINGS.md (F8, F38a)
+# amixer cannot close the capture path here: the driver answers "Operation
+# not permitted" (F8). Each capture PCM node gets /dev/null bound over it.
 
-# State keys (per node):
-#   mic.node.<basename>.mode.orig  — original mode (e.g. "660")
-#   mic.node.<basename>.bound      — "1" if we bind-mounted /dev/null over it
-#   mic.applied                    — "1" if harden completed (any node bound)
-
-# mod_mic_list_capture_nodes
-#   Print all capture PCM device-node paths under /dev/snd, one per line.
-#   Dynamic enumeration takes precedence over any hardcoded fallback:
-#     1) walk /dev/snd/pcmC* and select names ending in 'c' (capture)
-#     2) cross-check with /proc/asound/pcm lines whose INFO column
-#        contains "capture" — only nodes that appear in BOTH sources
-#        are kept (so we never accidentally target a playback node if
-#        the kernel naming is unusual)
-#     3) only when there is nothing to scan (no /dev/snd and no
-#        /proc/asound/pcm, e.g. a dev machine), fall back to the known
-#        webOS 10 capture list. A TV whose sound card has no capture
-#        device (webOS 4 43UM7300: the mic is in the remote) prints
-#        nothing.
 MIC_NONE="mic: no built-in microphone (no capture device; the remote's mic is the voice module's)"
 
-mod_mic_list_capture_nodes() {
-    # Both sources are kept in variables, not files: status calls this too
-    # and must not write.
-    found_dynamic=0
-    # Source 1: device nodes in /dev/snd ending in 'c'
-    _mic_devs=
-    if [ -d /dev/snd ]; then
-        _mic_devs=$(for n in /dev/snd/pcmC*c; do [ -e "$n" ] && printf '%s\n' "$n"; done)
-    fi
+# Capture devices whose /proc/asound/pcm name matches (any case) carry the
+# TV's own sound: binding one silences Bluetooth headphones or the soundbar
+# (#1, #17). webOS 11 card 1 has SpeakerFeedback, MixerCapture,
+# SoundEngineCapture and BluetoothCapture next to "WoV PDM Mic"; webOS 10
+# calls the soundbar one MARS WOWCAST.
+MIC_LOOPBACK_NAMES='feedback|mixer|soundengine|bluetooth|wowcast|loopback'
 
-    # Source 2: /proc/asound/pcm — lines look like:
-    #   00-00: ... : playback 1 : capture 1
-    # A node is a capture node iff its line has "capture" in the INFO
-    # column after the second ':' and the PCM info contains the device
-    # card+device numbers we can map to a node path. The numeric field
-    # is zero-padded ("00-10") but /dev/snd uses the unpadded form
-    # ("pcmC0D10c"), so we strip leading zeros before composing the path.
+# Only where neither /dev/snd nor /proc/asound/pcm exists to scan.
+MIC_KNOWN_NODES='/dev/snd/pcmC0D11c
+/dev/snd/pcmC0D12c
+/dev/snd/pcmC0D13c
+/dev/snd/pcmC1D0c'
+
+_mod_mic_pcm_src() {
     if [ -n "${OYG_PROC_ASOUND_PCM:-}" ] && [ -r "$OYG_PROC_ASOUND_PCM" ]; then
         _pcm_src=$OYG_PROC_ASOUND_PCM
     elif [ -r /proc/asound/pcm ]; then
@@ -54,316 +26,169 @@ mod_mic_list_capture_nodes() {
     else
         _pcm_src=
     fi
-    _mic_proc=
-    if [ -n "$_pcm_src" ]; then
-        _mic_proc=$(awk -F': ' '
-            /^ *[0-9]+-[0-9]+:/ {
-                split($1, hd, "-");
-                card = hd[1] + 0; dev  = hd[2] + 0;
-                # Exclude internal SoC audio loopback capture endpoints:
-                # - card 0 dev 10 (hw:0,10): Bluetooth audio source (btaudiosrc)
-                # - card 0 dev 14 (hw:0,14): WOWCAST wireless soundbar loopback
-                if (card == 0 && (dev == 10 || dev == 14)) next;
-                rest = $0; sub(/^[^:]*:[^:]*: /, "", rest);
-                if (rest ~ /capture/) printf "/dev/snd/pcmC%dD%dc\n", card, dev;
-            }
-        ' "$_pcm_src" 2>/dev/null)
+}
+
+# _mod_mic_pcm_scan mic|loop — the capture nodes in $_pcm_src that are
+# microphones, or that carry the TV's own sound.
+_mod_mic_pcm_scan() {
+    [ -n "$_pcm_src" ] || return 0
+    awk -F': ' -v want="$1" -v loop="$MIC_LOOPBACK_NAMES" '
+        /^ *[0-9]+-[0-9]+:/ {
+            split($1, hd, "-");
+            card = hd[1] + 0; dev = hd[2] + 0;
+            rest = $0; sub(/^[^:]*:[^:]*: /, "", rest);
+            if (rest !~ /capture/) next;
+            # Card 0 by number, as webOS 11 names its devices only lg115x.N:
+            # dev 10 is the Bluetooth audio source, dev 14 the WOWCAST soundbar.
+            is_loop = (card == 0 && (dev == 10 || dev == 14)) \
+                || tolower($2 " " $3) ~ loop;
+            if ((want == "loop") == is_loop) printf "/dev/snd/pcmC%dD%dc\n", card, dev;
+        }
+    ' "$_pcm_src" 2>/dev/null
+}
+
+_mod_mic_listed() {
+    printf '%s\n' "$2" | grep -Fxq -- "$1"
+}
+
+# Status calls this too: it must not write any file.
+mod_mic_list_capture_nodes() {
+    _mod_mic_pcm_src
+    _mic_proc=$(_mod_mic_pcm_scan mic)
+    _mic_loop=$(_mod_mic_pcm_scan loop)
+    _mic_devs=
+    if [ -d /dev/snd ]; then
+        for n in /dev/snd/pcmC*c; do
+            [ -e "$n" ] || continue
+            _mod_mic_listed "$n" "$_mic_loop" || _mic_devs="$_mic_devs $n"
+        done
     fi
 
-    # Cross-check: keep a node only if it appears in BOTH sources.
-    # If one source is empty (e.g. dev box with no /dev/snd), use the
-    # other source alone. If both are empty but there was something to
-    # scan, the TV has no built-in mic: print nothing.
     if [ -n "$_mic_devs" ] && [ -n "$_mic_proc" ]; then
-        # Both: intersection, dynamic wins. Node paths have no spaces.
         for n in $_mic_devs; do
-            if printf '%s\n' "$_mic_proc" | grep -Fxq -- "$n"; then
-                printf '%s\n' "$n"
-                found_dynamic=1
-            fi
+            _mod_mic_listed "$n" "$_mic_proc" && printf '%s\n' "$n"
         done
     elif [ -n "$_mic_devs" ]; then
-        printf '%s\n' "$_mic_devs"
-        found_dynamic=1
+        printf '%s\n' $_mic_devs
     elif [ -n "$_mic_proc" ]; then
         printf '%s\n' "$_mic_proc"
-        found_dynamic=1
-    elif [ -d /dev/snd ] || [ -n "$_pcm_src" ]; then
-        found_dynamic=1
-    else
-        # Fallback list, only used when nothing is enumerable on the box.
-        # This is the device's known capture-node list (excluding loopbacks).
-        cat <<'EOF'
-/dev/snd/pcmC0D11c
-/dev/snd/pcmC0D12c
-/dev/snd/pcmC0D13c
-/dev/snd/pcmC1D0c
-EOF
+    elif [ ! -d /dev/snd ] && [ -z "$_pcm_src" ]; then
+        printf '%s\n' "$MIC_KNOWN_NODES"
     fi
-
-    [ "$found_dynamic" = "1" ]
-}
-
-# mod_mic_node_to_alsa <node-path>
-#   Map /dev/snd/pcmC<card>D<dev>c  ->  hw:<card>,<dev>
-#   Echoes the ALSA device string. Echoes nothing if the input doesn't
-#   match the expected PCM node pattern.
-mod_mic_node_to_alsa() {
-    n=$1
-    case "$n" in
-        /dev/snd/pcmC[0-9]*D[0-9]*c)
-            base=$(basename "$n")
-            # pcmC0D10c -> card=0 dev=10
-            card=$(printf '%s' "$base" | sed -nE 's/^pcmC([0-9]+)D([0-9]+)c$/\1/p')
-            dev=$(printf  '%s' "$base" | sed -nE 's/^pcmC([0-9]+)D([0-9]+)c$/\2/p')
-            if [ -n "$card" ] && [ -n "$dev" ]; then
-                printf 'hw:%s,%s\n' "$card" "$dev"
-                return 0
-            fi
-            ;;
-    esac
-    return 1
-}
-
-# mod_mic_is_bound <node-path>
-#   Echo "1" if /proc/self/mounts shows <node> currently bind-mounted
-#   to /dev/null. Echo "0" otherwise. Never empty.
-mod_mic_is_bound() {
-    n=$1
-    # NOTE: do NOT grep for the literal "/dev/null" — a bind mount of /dev/null
-    # is recorded as root="/null", mountpoint=<node>, fstype=devtmpfs,
-    # source=devtmpfs, so that grep never matched and every re-apply stacked
-    # another bind mount. Detect a bind by asking whether <node> is a MOUNT
-    # POINT at all: field 2 in /proc/mounts, field 5 in /proc/self/mountinfo.
-    if [ -r /proc/self/mountinfo ] && \
-        awk -v t="$n" '$5 == t { f = 1 } END { exit !f }' /proc/self/mountinfo 2>/dev/null; then
-        printf '1\n'
-        return 0
-    fi
-    if [ -r /proc/mounts ] && \
-        awk -v t="$n" '$2 == t { f = 1 } END { exit !f }' /proc/mounts 2>/dev/null; then
-        printf '1\n'
-        return 0
-    fi
-    printf '0\n'
     return 0
 }
 
-# mod_mic_node_mode <node-path>
-#   Echo the current mode of <node> as an octal string ("660" etc.),
-#   or "" if stat fails.
-mod_mic_node_mode() {
-    n=$1
-    [ -e "$n" ] || return 0
-    stat -c '%a' "$n" 2>/dev/null || stat -f '%Lp' "$n" 2>/dev/null || true
+_mod_mic_alsa() {
+    printf '%s\n' "${1##*/}" | sed -nE 's/^pcmC([0-9]+)D([0-9]+)c$/hw:\1,\2/p'
+}
+
+_mod_mic_release() {
+    oyg_unbind_null mic "$1" "mic.node.${1##*/}.mode.orig" "mic.node.${1##*/}.bound"
 }
 
 mod_mic_harden() {
     require_root
     ensure_dirs
-
     nodes=$(mod_mic_list_capture_nodes)
     if [ -z "$nodes" ]; then
         print_status N/A "$MIC_NONE"
         return 0
     fi
 
-    bound_count=0
     rc=0
+    bound=0
     for n in $nodes; do
-        # Reject anything that is NOT a capture node (ends in 'c'). The
-        # dynamic enumeration already enforces this, but defense-in-depth:
-        # playback nodes and internal audio loopbacks must never be touched.
-        case "$n" in
-            */pcmC0D10c|*/pcmC0D14c)
+        case $n in
+            */pcmC0D10c | */pcmC0D14c)
                 warn "mic: skipping internal audio loopback $n"
-                continue
-                ;;
+                continue ;;
             /dev/snd/pcmC[0-9]*D[0-9]*c) ;;
             *)
                 err "mic: refusing to touch non-capture node $n"
                 rc=1
-                continue
-                ;;
+                continue ;;
         esac
+        base=${n##*/}
+        oyg_bind_null mic "$n" "mic.node.${base}.mode.orig" "mic.node.${base}.bound" 660
+        case $? in
+            0) bound=$((bound + 1)) ;;
+            1) rc=1 ;;
+        esac
+    done
+    [ "$bound" -gt 0 ] && state_put mic.applied 1
 
-        base=$(basename "$n")
-
-        if [ ! -e "$n" ]; then
-            # In dry-run on a dev box without /dev/snd, the fallback list
-            # is still enumerated. Print the planned actions so the
-            # operator can see exactly what would happen on the device.
-            # In a real run, treat a missing node as a soft skip — the
-            # device may legitimately not have every node enumerated by
-            # /proc/asound/pcm at this instant.
-            if [ "$OYG_DRY_RUN" = "1" ]; then
-                printf 'DRY-RUN: chmod 000 %s\n' "$n"
-                printf 'DRY-RUN: mount --bind /dev/null %s\n' "$n"
-                printf '[dry-run] mic: %s not present here; planned: chmod 000 + mount --bind /dev/null\n' "$n"
-            else
-                warn "mic: $n missing — skipping (node absent on this system)"
-            fi
-            continue
-        fi
-
-        already=$(mod_mic_is_bound "$n")
-        if [ "$already" = "1" ]; then
-            ok "mic: $n already bind-mounted to /dev/null (idempotent)"
-            state_put "mic.node.${base}.bound" "1"
-            bound_count=$((bound_count + 1))
-            continue
-        fi
-
-        # Record the original mode once, and only while the node is not
-        # bound: through a bind, stat reads /dev/null's 666.
-        orig=$(state_get "mic.node.${base}.mode.orig")
-        if [ -z "$orig" ]; then
-            orig=$(mod_mic_node_mode "$n")
-            [ -z "$orig" ] && orig="660"
-            state_put "mic.node.${base}.mode.orig" "$orig"
-        fi
-
-        # chmod 000 first — a process holding an open fd cannot bypass
-        # the bind-mount, but stripping world+group perms is a cheap,
-        # independent belt-and-braces on top of the bind.
-        if run chmod 000 "$n" 2>/dev/null; then
-            ok "mic: chmod 000 $n (was $orig)"
-        else
-            warn "mic: chmod 000 on $n denied (will still bind-mount)"
-        fi
-
-        if run mount --bind /dev/null "$n" 2>/dev/null; then
-            ok "mic: mount --bind /dev/null $n (capture neutralised)"
-            state_put "mic.node.${base}.bound" "1"
-            bound_count=$((bound_count + 1))
-        else
-            err "mic: mount --bind /dev/null $n failed"
-            state_drop "mic.node.${base}.bound"
-            rc=1
+    # An older version bound loopbacks too: give them back now, not at the
+    # next restart (#17).
+    _mod_mic_pcm_src
+    for n in $(_mod_mic_pcm_scan loop); do
+        base=${n##*/}
+        [ -n "$(state_get "mic.node.${base}.bound")$(state_get "mic.node.${base}.mode.orig")" ] || continue
+        _mod_mic_release "$n" || rc=1
+        if oyg_dry; then
+            ok "mic: would release $n — it carries the TV's own sound, not the room"
+        elif ! oyg_mounted "$n"; then
+            ok "mic: released $n — it carries the TV's own sound, not the room"
         fi
     done
-
-    if [ "$bound_count" -gt 0 ]; then
-        state_put "mic.applied" "1"
-    fi
-
     return $rc
 }
 
 mod_mic_restore() {
     require_root
-
-    # The nodes present now plus every node harden recorded, so a node that
-    # is missing from /proc/asound right now is still restored.
+    rc=0
+    # Also every node in the state: one missing from /proc/asound right now
+    # is still restored.
     nodes=$( { mod_mic_list_capture_nodes
                awk -F= '$1 ~ /^mic\.node\..*\.(bound|mode\.orig)$/ {
                    k = $1; sub(/^mic\.node\./, "", k); sub(/\.(bound|mode\.orig)$/, "", k)
                    print "/dev/snd/" k }' "$OYG_STATE" 2>/dev/null; } | sort -u)
-    rc=0
-
     for n in $nodes; do
-        base=$(basename "$n")
-        bound=$(state_get "mic.node.${base}.bound")
-        orig=$(state_get "mic.node.${base}.mode.orig")
-
-        if [ "$bound" = "1" ]; then
-            # Verify it is OURS — i.e. we recorded binding it. The
-            # /proc/self/mounts check is belt-and-braces; we never
-            # umount something we didn't mount.
-            if mod_mic_is_bound "$n" | grep -q '^1$'; then
-                if run umount "$n" 2>/dev/null; then
-                    ok "mic: umounted $n"
-                else
-                    warn "mic: could not umount $n — manual cleanup required"
-                    rc=1
-                fi
-            else
-                ok "mic: $n already unbound"
-            fi
-        fi
-        # Still bound: a chmod now would land on /dev/null. Keep the state
-        # for the next restore.
-        if [ "$OYG_DRY_RUN" != "1" ] && [ "$(mod_mic_is_bound "$n")" = "1" ]; then
-            continue
-        fi
-        state_drop "mic.node.${base}.bound"
-
-        if [ -n "$orig" ] && [ "$orig" != "0" ] && [ -e "$n" ]; then
-            if oyg_chmod_back "$n" "$orig"; then
-                ok "mic: $n mode is $orig"
-            else
-                warn "mic: could not restore mode on $n to $orig"
-                rc=1
-            fi
-        fi
-        state_drop "mic.node.${base}.mode.orig"
+        _mod_mic_release "$n" || rc=1
     done
-
-    # Also tolerate old amixer state keys from previous installs. The old
-    # mic.sh stored keys like mic.Capture.prev / mic.numid628.prev. We
-    # do not re-run amixer (it's pointless on this device), but we drop
-    # the stale keys so the state file stays clean and status doesn't
-    # echo PARTIAL off them.
+    # The amixer keys of versions before the bind.
     for k in mic.applied \
              mic.Capture.prev mic.Capture.noperm \
              mic.Mic.prev mic.Mic.noperm \
              mic.numid628.prev mic.numid628.noperm; do
         state_drop "$k"
     done
-
-    state_drop "mic.applied"
     return $rc
 }
 
-# Status helper: for one node, decide OK / FAIL / N/A.
-# Prints nothing; sets the variables `mic_node_state` and `mic_node_detail`.
-mod_mic_check_one() {
-    n=$1
-    alsa=$(mod_mic_node_to_alsa "$n")
-    base=$(basename "$n")
-
-    if [ "$OYG_DRY_RUN" = "1" ]; then
-        bound=$(state_get "mic.node.${base}.bound")
-        if [ "$bound" = "1" ]; then
-            mic_node_state=OK
-            mic_node_detail="mic: $n bind-mounted to /dev/null (dry-run)"
+# _mod_mic_check <node> — prints the node's status line; returns 1 on FAIL.
+_mod_mic_check() {
+    if oyg_dry; then
+        if [ "$(state_get "mic.node.${1##*/}.bound")" = "1" ]; then
+            print_status OK "mic: $1 bind-mounted to /dev/null (dry-run)"
         else
-            mic_node_state=N/A
-            mic_node_detail="mic: $n not bound (dry-run)"
+            print_status N/A "mic: $1 not bound (dry-run)"
         fi
-        return
+        return 0
     fi
-
-    # Real check: bound-to-/dev/null right now?
-    if mod_mic_is_bound "$n" | grep -q '^1$'; then
-        # Active verification: try arecord. If arecord is missing, skip
-        # the active test but still mark OK (the bind itself is the
-        # guarantee).
-        if have arecord && [ -n "$alsa" ]; then
-            out=$(arecord -D "$alsa" -f S16_LE -r 16000 -c 1 -d 1 -t raw 2>/dev/null)
-            rc_a=$?
-            bytes=$(printf '%s' "$out" | wc -c | tr -d ' ')
-            if [ "$bytes" = "0" ] || [ "$rc_a" != "0" ]; then
-                mic_node_state=OK
-                mic_node_detail="mic: $alsa ($n) bound, arecord produced 0 bytes / rc=$rc_a"
-            else
-                mic_node_state=FAIL
-                mic_node_detail="mic: $alsa ($n) bound BUT arecord produced $bytes bytes — re-apply required"
-            fi
-        else
-            if have arecord; then
-                mic_node_state=OK
-                mic_node_detail="mic: $n bind-mounted to /dev/null (no ALSA device string derivable)"
-            else
-                mic_node_state=OK
-                mic_node_detail="mic: $n bind-mounted to /dev/null (arecord missing — active check skipped)"
-            fi
-        fi
-        return
+    if ! oyg_mounted "$1"; then
+        print_status FAIL "mic: $1 NOT bound to /dev/null — capture still live"
+        return 1
     fi
-
-    mic_node_state=FAIL
-    mic_node_detail="mic: $n NOT bound to /dev/null — capture still live"
+    if ! have arecord; then
+        print_status OK "mic: $1 bind-mounted to /dev/null (arecord missing — active check skipped)"
+        return 0
+    fi
+    _m_alsa=$(_mod_mic_alsa "$1")
+    if [ -z "$_m_alsa" ]; then
+        print_status OK "mic: $1 bind-mounted to /dev/null (no ALSA device string derivable)"
+        return 0
+    fi
+    # wc counts from the pipe: $(...) drops NULs, and silence is all NULs.
+    _m_out=$( { { arecord -D "$_m_alsa" -f S16_LE -r 16000 -c 1 -d 1 -t raw 2>/dev/null
+                  echo "rc=$?" >&3; } | wc -c; } 3>&1 )
+    _m_rc=$(printf '%s\n' "$_m_out" | sed -n 's/^rc=//p')
+    _m_bytes=$(printf '%s\n' "$_m_out" | sed '/^rc=/d; s/ //g')
+    if [ "$_m_bytes" = "0" ] || [ "$_m_rc" != "0" ]; then
+        print_status OK "mic: $_m_alsa ($1) bound, arecord produced 0 bytes / rc=$_m_rc"
+        return 0
+    fi
+    print_status FAIL "mic: $_m_alsa ($1) bound BUT arecord produced $_m_bytes bytes — re-apply required"
+    return 1
 }
 
 mod_mic_status() {
@@ -372,31 +197,16 @@ mod_mic_status() {
         print_status N/A "$MIC_NONE"
         return
     fi
-    applied=$(state_get "mic.applied")
-    [ "$applied" = "1" ] || {
+    if [ "$(state_get mic.applied)" != "1" ]; then
         print_status N/A "mic: not hardened"
         return
-    }
-
-    any_fail=0
-    any_ok=0
-    arecord_warn=0
-    for n in $nodes; do
-        mod_mic_check_one "$n"
-        print_status "$mic_node_state" "$mic_node_detail"
-        case "$mic_node_state" in
-            OK)   any_ok=1 ;;
-            FAIL) any_fail=1 ;;
-        esac
-    done
-
-    # Operator-visible warning when arecord is missing — the check
-    # above falls back to "bind present implies OK", which is honest
-    # but weaker than the active test.
-    if ! have arecord; then
-        warn "mic: arecord not installed — active verification skipped; status reflects bind-mount state only"
     fi
 
-    [ "$any_fail" = "1" ] && return 1
-    return 0
+    any_fail=0
+    for n in $nodes; do
+        _mod_mic_check "$n" || any_fail=1
+    done
+    have arecord \
+        || warn "mic: arecord not installed — active verification skipped; status reflects bind-mount state only"
+    [ "$any_fail" = "0" ]
 }
