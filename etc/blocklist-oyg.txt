@@ -182,7 +182,10 @@ he-eu-ai.lgthinq.com             # HomeEdge / AI voice backend (EU region)
 # These are the *functional* halves of SDX, so blocking them breaks features:
 #   nextlgsdp.com    the delivery platform itself (sdp_auth / init / common /
 #                    apps / onnow / search / nlp / airplay) — the LG APP STORE
-#                    and app updates stop working.
+#                    and app updates stop working. The app's LG store button
+#                    opens it for 15 minutes, with the store's few hosts under
+#                    lgwebostv.com, lgtvsdp.com and tv.wiselg.com (dns.sh
+#                    store-open, #9).
 #   tv.wiselg.com    voice_proxy_secure, iot_push_secure, iot_sports_secure,
 #                    cdp_service_secure, lgshop_secure, cpauth_secure,
 #                    cdpbeacon_secure, rdxdev_secure, wise_account, buddy,

@@ -192,3 +192,15 @@ test_on_tv_checks_every_step_name_before_it_starts() {
     assert_not_contains "$(calls)" "status-fast.sh" "status ran before the bad name was seen"
     [ ! -d "$T_TMP/logs" ] || fail "a run that never started left a log folder"
 }
+
+test_on_tv_help_lists_every_app_button() {
+    help=$(sh "$OYG_SRC/tests/on-tv.sh" --help 2>&1)
+    assert_contains "$help" "unless OYG_TV_FORCE=1."
+    assert_eq "$(sh "$OYG_SRC/tests/on-tv.sh" 2>&1)" "$help" "the help without arguments"
+    for act in $(grep -o 'data-act="[^"]*"' "$OYG_SRC/app/index.html" | cut -d'"' -f2); do
+        case " $(printf '%s' "$help" | tr '\n' ' ') " in
+            *" $act "*) ;;
+            *) fail "on-tv.sh --help does not list the $act button" ;;
+        esac
+    done
+}

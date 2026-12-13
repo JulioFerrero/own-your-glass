@@ -1,7 +1,7 @@
 # Never add a command that reaches a device, a service or a process
 # (systemctl, initctl, ip, mount, luna-send, ps, ...): tests stub those.
 T_TOOLS="sh awk sed grep cat ls mkdir rm rmdir mv cp ln chmod stat mktemp date tr cut
-head tail wc sort uniq basename dirname find cksum cmp diff sleep touch readlink tee
+head tail wc sort uniq basename dirname find cksum md5sum cmp diff sleep touch readlink tee
 xargs env expr od id uname printf echo true false test sync timeout nohup"
 
 t_setup() {

@@ -16,10 +16,11 @@ var DEFAULT_BIND = '127.0.0.2';
 var DEFAULT_PORT = 53;
 var DEFAULT_LOG = '/var/lib/own-your-glass/dns-audit.log';
 var DEFAULT_UPSTREAM_TIMEOUT = 2.5;
+var MAX_OPEN_SECS = 3600;
 var UPSTREAM_PORT = 53;
 var UPSTREAM_TRIES = 2;
 var TCP_CONN_LIFETIME = 5.0;
-var PROBE_NAME = 'es.nextlgsdp.com';
+var PROBE_NAME = 'probe.own-your-glass.invalid';
 var PROBE_TXN = 0xabcd;
 var QTYPE_A = 1;
 var QTYPE_AAAA = 28;
@@ -119,14 +120,69 @@ HostsRules.prototype.refreshIfChanged = function () {
     if (mtime !== this.mtime) this.reload();
 };
 
-HostsRules.prototype.matches = function (qname) {
+HostsRules.prototype.matches = function (qname, open) {
     var name = canon(qname || '');
     if (!name || isLocalhost(name)) return false;
-    var labels = name.split('.');
+    var labels = name.split('.'), blocked = false;
     for (var i = labels.length - 1; i >= 0; i--) {
-        if (this.rules.hasOwnProperty(labels.slice(i).join('.'))) return true;
+        var suffix = labels.slice(i).join('.');
+        if (open && open.hasOwnProperty(suffix)) blocked = false;
+        else if (this.rules.hasOwnProperty(suffix)) blocked = true;
     }
-    return false;
+    return blocked;
+};
+
+// At boot the TV's clock can be years behind, so a line more than
+// MAX_OPEN_SECS ahead opens nothing.
+function OpenWindow(file) {
+    this.file = file;
+    this.seen = '';
+    this.entries = [];
+    this.dead = '';
+}
+
+OpenWindow.prototype.refresh = function () {
+    var st, text;
+    try {
+        st = fs.statSync(this.file);
+    } catch (e) {
+        this.seen = '';
+        this.entries = [];
+        return;
+    }
+    var seen = st.mtime.getTime() + ':' + st.ino + ':' + st.size;
+    if (seen === this.seen) return;
+    try {
+        text = fs.readFileSync(this.file, 'ascii');
+    } catch (e2) {
+        text = '';
+    }
+    var entries = [], lines = text.split('\n');
+    for (var i = 0; i < lines.length; i++) {
+        var parts = lines[i].replace(/^\s+|\s+$/g, '').split(/\s+/);
+        if (parts.length !== 2 || !/^[0-9]+$/.test(parts[0])) continue;
+        var name = canon(parts[1]);
+        if (name) entries.push({ until: parseInt(parts[0], 10), name: name });
+    }
+    this.seen = seen;
+    this.entries = entries;
+};
+
+// A file that opened nothing once stays shut until it changes: with the clock
+// set back it could open the store again.
+OpenWindow.prototype.openAt = function (nowSecs) {
+    this.refresh();
+    if (!this.seen || this.seen === this.dead) return null;
+    var open = null;
+    for (var i = 0; i < this.entries.length; i++) {
+        var e = this.entries[i];
+        if (e.until > nowSecs && e.until - nowSecs <= MAX_OPEN_SECS) {
+            open = open || {};
+            open[e.name] = true;
+        }
+    }
+    if (!open) this.dead = this.seen;
+    return open;
 };
 
 // Compression pointers are followed backwards only, so a looping packet
@@ -286,6 +342,11 @@ Cache.prototype.drop = function (key) {
     if (i >= 0) this.keys.splice(i, 1);
 };
 
+Cache.prototype.clear = function () {
+    this.data = {};
+    this.keys = [];
+};
+
 Cache.prototype.put = function (key, payload) {
     if (this.off) return;
     if (this.data.hasOwnProperty(key)) this.drop(key);
@@ -299,6 +360,8 @@ function Resolver(opts, rules, auditFd, cache) {
     this.rules = rules;
     this.auditFd = auditFd;
     this.cache = cache;
+    this.window = opts.open ? new OpenWindow(opts.open) : null;
+    this.openSig = '';
     this.counts = { q: 0, block: 0, forward: 0, cache_hit: 0, fwd_fail: 0,
                     parse_skip: 0, tcp_conn: 0, udp_pkts: 0, tcp_pkts: 0 };
     this.udp = null;
@@ -311,6 +374,19 @@ Resolver.prototype.log = function (line) {
     try { fs.writeSync(this.auditFd, line + '\n'); } catch (e) { /* disk full */ }
 };
 
+// Answers cached before the window changed would hold the old one for minutes.
+Resolver.prototype.openNow = function (nowSecs) {
+    if (!this.window) return null;
+    var open = this.window.openAt(nowSecs === undefined ? Date.now() / 1000 : nowSecs);
+    var sig = open ? Object.keys(open).sort().join(' ') : '';
+    if (sig !== this.openSig) {
+        this.cache.clear();
+        this.openSig = sig;
+        out(ts() + '  WINDOW  ' + (sig ? 'open: ' + sig : 'shut'));
+    }
+    return open;
+};
+
 Resolver.prototype.handle = function (payload, client, proto, send) {
     var self = this, c = this.counts;
     c.q++;
@@ -318,12 +394,16 @@ Resolver.prototype.handle = function (payload, client, proto, send) {
     var q = parseQuery(payload);
     if (!q) { c.parse_skip++; return; }
     var txn = payload.readUInt16BE(0);
+    // A .invalid name never resolves upstream: 0.0.0.0 for it can only come
+    // from here, whatever the lists hold or the LG store window opens.
+    if (q.name && canon(q.name) === PROBE_NAME) { send(blockedReply(txn, q.name, q.qtype)); return; }
     this.rules.refreshIfChanged();
+    var open = this.openNow(), openSig = this.openSig;
     var key = q.name ? canon(q.name) + '|' + q.qtype : null;
     var cached = key && this.cache.get(key);
     if (cached) { c.cache_hit++; send(retxn(cached, txn)); return; }
 
-    if (this.rules.matches(q.name)) {
+    if (this.rules.matches(q.name, open)) {
         var sink = SINK[q.qtype], reply = blockedReply(txn, q.name, q.qtype);
         if (sink) c.block++;
         this.log(ts() + '  BLOCK  ' + q.name + '  ' + (sink ? sink.text : 'NXDOMAIN') +
@@ -340,7 +420,7 @@ Resolver.prototype.handle = function (payload, client, proto, send) {
             if (resp) {
                 resp = retxn(resp, txn);
                 c.forward++;
-                if (key) self.cache.put(key, resp);
+                if (key && self.openSig === openSig) self.cache.put(key, resp);
                 send(resp);
             } else if (tries < UPSTREAM_TRIES) {
                 tryUpstream();
@@ -432,19 +512,22 @@ function parseArgs(argv) {
         upstream: env.OYG_DNS_UPSTREAM || '',
         hosts: env.OYG_HOSTS_FILE || DEFAULT_HOSTS,
         audit: env.OYG_DNS_AUDIT || DEFAULT_LOG,
+        open: env.OYG_DNS_OPEN || '',
+        rev: '',
         upstreamTimeout: DEFAULT_UPSTREAM_TIMEOUT,
         cacheSize: 512,
         cacheTtl: 120
     };
     var names = { '--bind': 'bind', '--port': 'port', '--upstream': 'upstream', '--hosts': 'hosts',
-                  '--audit': 'audit', '--upstream-timeout': 'upstreamTimeout',
+                  '--audit': 'audit', '--open': 'open', '--rev': 'rev', '--upstream-timeout': 'upstreamTimeout',
                   '--cache-size': 'cacheSize', '--cache-ttl': 'cacheTtl' };
     for (var i = 0; i < argv.length; i++) {
         var a = argv[i], v = null, eq = a.indexOf('=');
         if (eq > 0) { v = a.slice(eq + 1); a = a.slice(0, eq); }
         if (a === '-h' || a === '--help') {
             out('usage: dnssink.js [--bind ADDR] [--port N] --upstream IP [--hosts FILE] [--audit FILE]\n' +
-                '                  [--upstream-timeout SECS] [--cache-size N] [--cache-ttl SECS]\n' +
+                '                  [--open FILE] [--rev ID] [--upstream-timeout SECS] [--cache-size N]\n' +
+                '                  [--cache-ttl SECS]\n' +
                 '       dnssink.js --probe ADDR PORT NAME   (exit 0 if a sink answers)');
             process.exit(0);
         }

@@ -3,7 +3,8 @@
 #   OYG_TV=root@<tv-ip> sh tests/on-tv.sh install apply status reboot
 # Steps run in order and stop at the first that fails:
 #   install    build the app and install it through Homebrew Channel
-#   <button>   apply check revert-all dns-on dns-off home-clean home-stock restore-net
+#   <button>   apply check revert-all dns-on dns-off store-open store-close
+#              home-clean home-stock restore-net
 #   status     the fast status: every line that is not OK
 #   reboot     reboot and wait for the boot hook (OYG_TV_SCREEN_OFF=1: screen off after)
 # Logs, and a backup of the toolkit's state taken before the first step that
@@ -13,8 +14,8 @@
 
 set -u
 case ${1:-} in
-    "") sed -n '2,12s/^# \{0,1\}//p' "$0"; exit 64 ;;
-    -h | --help) sed -n '2,12s/^# \{0,1\}//p' "$0"; exit 0 ;;
+    "") sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; exit 64 ;;
+    -h | --help) sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; exit 0 ;;
 esac
 REPO=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 TV=${OYG_TV:?set OYG_TV to the TV as ssh reaches it, like root@<tv-ip>}

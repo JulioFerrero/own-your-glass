@@ -281,12 +281,48 @@ different class of leak.
   (3 tries), and if it will not come back, reverts the override (umount)
   so the TV drops onto ConnMan's own resolv.conf — never left without DNS
   for long (lookups fail between the resolver dying and the watchdog's
-  next 15 s check). **Undoing C.**
+  next 15 s check). Under Variant C a revert with no sink left also undoes
+  C, because LG's daemons ask `127.0.0.1:53` themselves and only the stock
+  connmand answers there then. **Undoing C.**
   `dns.sh stop` (and therefore `oyg restore` / `uninstall.sh`) detects the
   C state and runs `scripts/rollback-c.sh` first — stock launcher back,
   connmand restarted with its proxy. **Audit trail.**
   `$OYG_ROOT/dns-audit.log` records every blocked lookup (timestamp, client,
-  name, qtype) — that is what proves layer 4 is doing real work.
+  name, qtype) — that is what proves layer 4 is doing real work. **LG store
+  window.** Browsing the LG store and installing apps need `nextlgsdp.com`
+  and `lgwebostv.com` (the store), `security.lgtvsdp.com` (app licences and
+  the check of its pictures: SAFE blocks `lgtvsdp.com`, so without it every
+  install fails with "Failed to get app license rights") and
+  `ngfts.tv.wiselg.com` / `eic-gfts.tv.wiselg.com` (downloads and pictures)
+  (#9). `dns.sh store-open [MIN]` (the app's LG store button, 15 min, which
+  then starts the store) writes `$OYG_ROOT/dns-open`, one `<epoch> <name>`
+  line per name. Until that time the sink lets each name and what lies under
+  it through; a rule for a longer name still blocks (`ibs.nextlgsdp.com`,
+  `rdx2.nextlgsdp.com`, `eic.tv.wiselg.com`, ...), and the rest of
+  `lgtvsdp.com` and `wiselg.com` stays blocked. A name `/etc/hosts` lists
+  exactly (layer 1) stays blocked too, because libc reads that file before it
+  asks the sink: the SAFE country hosts `de.nextlgsdp.com` and
+  `ca.nextlgsdp.com` are such names, so a store that needs them may stay shut
+  (not tested). `store-open` writes nothing when no sink runs or the lists in
+  use block none of these names. The sink empties its cache when the window
+  opens or shuts, and does not cache an answer that arrives after a change,
+  so neither waits for cached answers to expire. A file that opened nothing
+  once stays shut until it changes, so a clock set back cannot reopen the
+  store, and a line more than an hour ahead opens nothing, because the TV's
+  clock can be years behind at boot. `dns.sh store-close` and `dns.sh stop`
+  remove the file, and every new sink starts with it gone, so a reboot closes
+  the store too. The window acts on lookups only: connections opened while it
+  was open stay up until they close (on a test TV the store failed again
+  within 5 minutes). A sink keeps the code it started with, so `dns.sh start`
+  (so Apply) and `store-open` replace one whose `dnssink.js` differs from the
+  file it runs (`dns.sh` passes the file's md5 as `--rev`), and `start`
+  replaces one that runs but misses 3 probes 1 s apart. If the new one does
+  not start they revert the override rather than leave the TV with no DNS.
+  `start`, `store-open`, `store-close` and `stop` take `/tmp/oyg-dns.lock` in
+  turn, so none of them undoes another's work; `store-close` and `stop` go
+  ahead without it after 60 s, so Close and Turn off always act. The health checks ask `probe.own-your-glass.invalid`, which
+  the sink answers with 0.0.0.0 itself, so they do not depend on the lists or
+  the window.
 
 ### How to confirm layer 4 is doing its job (one-shot)
 

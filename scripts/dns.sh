@@ -27,13 +27,22 @@ RESOLVER="$OYG_HERE/dnssink.js"
 WATCHDOG="$OYG_HERE/watch-dns.sh"
 CONNMANCTL=/usr/bin/connmanctl
 VARIANT_C_LAUNCHER=/etc/systemd/system/scripts/connman.sh
+ROLLBACK_C="$OYG_HERE/rollback-c.sh"
 
 DNS_BIND=${OYG_DNS_BIND:-$(oyg_dns_bind)}
 DNS_PORT=53
 DNS_LOG="$OYG_ROOT/dns.log"
 AUDIT_LOG="$OYG_ROOT/dns-audit.log"
 HOSTS_FILE="$OYG_ROOT/hosts"
+STORE_OPEN="$OYG_ROOT/dns-open"
+# What the LG store needs (#9): the store itself, app licences and the check
+# of its pictures, then downloads and pictures.
+STORE_NAMES="nextlgsdp.com lgwebostv.com security.lgtvsdp.com ngfts.tv.wiselg.com eic-gfts.tv.wiselg.com"
 STATE_PID="$OYG_ROOT/dns.pid"
+# On tmpfs, like OYG_RUN_LOCK. start and store-open stop and start the sink:
+# two at once would kill each other's.
+DNS_LOCK=/tmp/oyg-dns.lock
+DNS_LOCK_WAIT=60
 WATCHDOG_PID="$OYG_ROOT/watch-dns.pid"
 TIMER_PID="$OYG_ROOT/dns-autorevert.pid"
 RESOLV_TARGET=/etc/resolv.conf
@@ -100,6 +109,18 @@ resolver_alive() {
     oyg_live_pid "$STATE_PID" >/dev/null && _probe_resolver_direct
 }
 
+# watch-wake runs start when the TV wakes, at its busiest: one missed probe
+# under load is not a death (watch-dns.sh waits for two).
+_sink_answers() {
+    _sa_n=0
+    until resolver_alive; do
+        oyg_pid_runs "$STATE_PID" dnssink >/dev/null || return 1
+        _sa_n=$((_sa_n + 1))
+        [ "$_sa_n" -lt 3 ] || return 1
+        oyg_nap 1
+    done
+}
+
 _start_resolver() {
     if ! pair=$(discover_upstream); then
         err "dns: could not discover an upstream resolver"
@@ -113,8 +134,11 @@ _start_resolver() {
 
     ensure_dirs
     : >>"$AUDIT_LOG"
+    rm -f "$STORE_OPEN" 2>/dev/null
+    rev=$(_resolver_rev)
     nohup node "$RESOLVER" --bind "$DNS_BIND" --port "$DNS_PORT" --upstream "$upstream" \
-        --hosts "$HOSTS_FILE" --audit "$AUDIT_LOG" >>"$DNS_LOG" 2>&1 &
+        --hosts "$HOSTS_FILE" --audit "$AUDIT_LOG" --open "$STORE_OPEN" ${rev:+--rev "$rev"} \
+        >>"$DNS_LOG" 2>&1 &
     pid=$!
     oyg_nap 0.4
     if ! kill -0 "$pid" 2>/dev/null; then
@@ -146,6 +170,76 @@ _signal_resolver() {
     else
         warn "dns: could not $1 resolver pid=$2"
     fi
+}
+
+# A new sink started while the old one still held the port failed with
+# EADDRNOTAVAIL (watch-dns.sh), so this waits for it to go.
+_stop_resolver() {
+    if _sr_pid=$(oyg_pid_runs "$STATE_PID" dnssink); then
+        _signal_resolver TERM "$_sr_pid"
+        _sr_n=0
+        while [ "$_sr_n" -lt 20 ] && kill -0 "$_sr_pid" 2>/dev/null; do
+            oyg_nap 0.2
+            _sr_n=$((_sr_n + 1))
+        done
+        if kill -0 "$_sr_pid" 2>/dev/null; then
+            _signal_resolver KILL "$_sr_pid"
+            oyg_nap 0.5
+        fi
+    fi
+    rm -f "$STATE_PID" 2>/dev/null
+}
+
+_resolver_rev() {
+    md5sum <"${1:-$RESOLVER}" 2>/dev/null | cut -c1-12
+}
+
+# A sink keeps the code it started with: after an update, Apply would leave
+# the old one running until a reboot. Each sink is judged by the file it
+# runs: the app runs its own toolkit copy, the boot hook and watchers the
+# installed one, and judged by each other's they would swap sinks back and
+# forth.
+_resolver_too_old() {
+    _rt_pid=$(oyg_pid_runs "$STATE_PID" dnssink) || return 1
+    oyg_pid_runs "$STATE_PID" "--open " >/dev/null || return 0
+    _rt_js=$(tr '\0' '\n' 2>/dev/null <"$OYG_PROC/$_rt_pid/cmdline" | sed -n 2p)
+    [ -n "$_rt_js" ] || return 1
+    _rt_rev=$(_resolver_rev "$_rt_js")
+    [ -n "$_rt_rev" ] && ! oyg_pid_runs "$STATE_PID" "--rev $_rt_rev" >/dev/null
+}
+
+# _replace_resolver MESSAGE
+_replace_resolver() {
+    if [ ! -r "$RESOLVER" ] || ! have node; then
+        err "dns: cannot replace the resolver: node or $RESOLVER is missing"
+        return 1
+    fi
+    ok "$1"
+    _stop_resolver
+    _start_resolver && return 0
+    cmd_revert
+    err "dns: the new resolver did not start, so DNS blocking is off until it is turned on again"
+    return 1
+}
+
+_dns_lock() {
+    oyg_lock_dir "$DNS_LOCK" "$DNS_LOCK_WAIT" "dns.sh run" || return 1
+    trap 'rm -rf "$DNS_LOCK"' EXIT
+}
+
+# Close and Turn off must act even when another run hangs.
+_dns_lock_or_go() {
+    _dns_lock || warn "dns: going ahead without the lock"
+}
+
+_store_blocked() {
+    awk -v names="$STORE_NAMES" '
+        BEGIN { n = split(names, want, " ") }
+        $1 == "0.0.0.0" || $1 == "::1" {
+            for (i = 1; i <= n; i++)
+                if (want[i] == $2 || substr(want[i], length(want[i]) - length($2)) == "." $2) f = 1
+        }
+        END { if (!f) exit 1 }' "$HOSTS_FILE" 2>/dev/null
 }
 
 # /etc/resolv.conf links to /var/lib/misc/resolv.conf here: the bind lands
@@ -216,7 +310,7 @@ _resolv_umount() {
 # No nslookup options: BusyBox 1.24 rejects them.
 _verify_default_path() {
     have nslookup || return 0
-    case $(nslookup es.nextlgsdp.com 2>&1 | oyg_dns_answers) in
+    case $(nslookup probe.own-your-glass.invalid 2>&1 | oyg_dns_answers) in
         *0.0.0.0* | *::*) ;;
         *) return 1 ;;
     esac
@@ -273,10 +367,16 @@ cmd_start() {
     require_root
     [ -r "$RESOLVER" ] || { err "dns: resolver not found at $RESOLVER"; return 1; }
     have node || { err "dns: node missing from PATH"; return 1; }
-    if resolver_alive; then
-        ok "dns: resolver already running on $DNS_BIND:$DNS_PORT (pid $(cat "$STATE_PID" 2>/dev/null))"
+    if ! _sink_answers; then
+        if oyg_pid_runs "$STATE_PID" dnssink >/dev/null; then
+            _replace_resolver "dns: replacing a resolver that does not answer" || return 1
+        else
+            _start_resolver || return $?
+        fi
+    elif _resolver_too_old; then
+        _replace_resolver "dns: replacing a resolver that runs an older dnssink.js" || return 1
     else
-        _start_resolver || return $?
+        ok "dns: resolver already running on $DNS_BIND:$DNS_PORT (pid $(cat "$STATE_PID" 2>/dev/null))"
     fi
     cmd_apply --keep
 }
@@ -409,7 +509,33 @@ cmd_revert() {
     fi
     state_drop dns.applied
     state_drop dns.upstream
+    # Under Variant C connmand has no DNS proxy and LG's daemons ask
+    # 127.0.0.1:53 themselves: with no sink there, only the stock connmand
+    # answers them.
+    oyg_pid_runs "$STATE_PID" dnssink >/dev/null || _undo_variant_c || rv=1
     return $rv
+}
+
+# Once the sink has let go of 127.0.0.1:53: finding the port taken, the stock
+# connmand's proxy fell back to ::1, which does not answer on this TV, and
+# wrote "nameserver ::1": no DNS until a reboot (2026-10-26).
+_undo_variant_c() {
+    oyg_mounted "$VARIANT_C_LAUNCHER" || return 0
+    _uv_n=0
+    while [ "$_uv_n" -lt 25 ] && grep -q ' 0100007F:0035 ' /proc/net/udp 2>/dev/null; do
+        oyg_nap 0.2
+        _uv_n=$((_uv_n + 1))
+    done
+    _uv_rb=$ROLLBACK_C
+    [ -r "$_uv_rb" ] || _uv_rb="$OYG_ROOT/rollback-c.sh"
+    [ -r "$_uv_rb" ] && ROLLBACK_NO_SINK=1 sh "$_uv_rb"
+    if oyg_mounted "$VARIANT_C_LAUNCHER"; then
+        warn "dns: Variant C still active (patched connman launcher mounted) — connmand stays proxy-less until reboot"
+        return 1
+    fi
+    # dns.bind exists only under Variant C; without it everything uses 127.0.0.2.
+    rm -f "$OYG_ROOT/dns.bind" "$OYG_ROOT/go-c.done" 2>/dev/null
+    ok "dns: Variant C undone (stock connman launcher restored)"
 }
 
 cmd_stop() {
@@ -426,37 +552,13 @@ cmd_stop() {
     cmd_revert
 
     if [ -r "$STATE_PID" ]; then
-        if pid=$(oyg_pid_runs "$STATE_PID" dnssink); then
-            _signal_resolver TERM "$pid"
-            oyg_nap 0.4
-            oyg_pid_runs "$STATE_PID" dnssink >/dev/null && _signal_resolver KILL "$pid"
-        fi
-        rm -f "$STATE_PID" 2>/dev/null
+        _stop_resolver
     else
         ok "dns: no resolver pid file"
     fi
+    rm -f "$STORE_OPEN" 2>/dev/null
 
-    # Variant C goes last, once the sink has let go of 127.0.0.1:53: finding
-    # the port taken, the stock connmand's proxy fell back to ::1, which does
-    # not answer on this TV, and wrote "nameserver ::1": no DNS until a
-    # reboot (2026-10-26).
-    if oyg_mounted "$VARIANT_C_LAUNCHER"; then
-        n=0
-        while [ "$n" -lt 25 ] && grep -q ' 0100007F:0035 ' /proc/net/udp 2>/dev/null; do
-            oyg_nap 0.2
-            n=$((n + 1))
-        done
-        rb="$OYG_HERE/rollback-c.sh"
-        [ -r "$rb" ] || rb="$OYG_ROOT/rollback-c.sh"
-        [ -r "$rb" ] && ROLLBACK_NO_SINK=1 sh "$rb"
-        if oyg_mounted "$VARIANT_C_LAUNCHER"; then
-            warn "dns: Variant C still active (patched connman launcher mounted) — connmand stays proxy-less until reboot"
-            stop_rc=1
-        else
-            ok "dns: Variant C undone (stock connman launcher restored)"
-        fi
-    fi
-    # dns.bind exists only under Variant C; without it everything uses 127.0.0.2.
+    _undo_variant_c || stop_rc=1
     rm -f "$OYG_ROOT/dns.bind" "$OYG_ROOT/go-c.done" 2>/dev/null
 
     state_drop dns.applied
@@ -510,6 +612,58 @@ cmd_status() {
     else
         print_status FAIL "could not discover an upstream resolver"
     fi
+
+    if left=$(oyg_store_window_left); then
+        print_status PARTIAL "LG store open for $left more min ($(awk '{ printf "%s ", $2 }' "$STORE_OPEN" 2>/dev/null)reach LG)"
+    fi
+}
+
+cmd_store_open() {
+    require_root
+    mins=${1:-15}
+    case $mins in
+        "" | *[!0-9]*) mins=0 ;;
+    esac
+    # $((08)) is an error in sh: a leading 0 means octal.
+    mins=${mins#"${mins%%[!0]*}"}
+    case $mins in
+        [1-9] | [1-5][0-9] | 60) ;;
+        *)
+            err "dns: store-open takes minutes, 1 to 60: ${1:-}"
+            return 64
+            ;;
+    esac
+    if ! _sink_answers; then
+        if [ "$(state_get dns.applied 2>/dev/null)" = 1 ]; then
+            err "dns: the resolver is not answering: try again once the watchdog has restarted it"
+            return 1
+        fi
+        ok "dns: DNS blocking is off, so the LG store is not blocked"
+        return 0
+    fi
+    if ! _store_blocked; then
+        ok "dns: the LG store is not blocked: the lists in use leave it open"
+        return 0
+    fi
+    if _resolver_too_old; then
+        _replace_resolver "dns: replacing a resolver that runs an older dnssink.js" || return 1
+    fi
+    closes=$(($(date +%s) + mins * 60))
+    for name in $STORE_NAMES; do
+        printf '%s %s\n' "$closes" "$name"
+    done >"$STORE_OPEN.new" && mv "$STORE_OPEN.new" "$STORE_OPEN" || {
+        rm -f "$STORE_OPEN.new" 2>/dev/null
+        err "dns: cannot write $STORE_OPEN"
+        return 1
+    }
+    ok "dns: LG store open for $mins minutes; it closes by itself"
+    ok "dns:   reaching LG meanwhile: $STORE_NAMES"
+}
+
+cmd_store_close() {
+    require_root
+    rm -f "$STORE_OPEN" 2>/dev/null
+    ok "dns: LG store blocked again"
 }
 
 cmd_log() {
@@ -562,6 +716,9 @@ Usage:
   scripts/dns.sh status             # print what is live
   scripts/dns.sh log                # tail the audit log
   scripts/dns.sh test [domain ...]  # live probes against 127.0.0.2
+  scripts/dns.sh store-open [MIN]   # let the LG store through
+                                    # for MIN minutes (1-60, default 15)
+  scripts/dns.sh store-close        # block the LG store again now
 
 State keys managed under \$OYG_ROOT/state:
   dns.applied        1 if the resolv.conf override is in place
@@ -581,16 +738,18 @@ main() {
     sub=${1:-help}
     [ $# -gt 0 ] && shift
     case $sub in
-        start) cmd_start ;;
+        start) _dns_lock && cmd_start ;;
         failclosed) cmd_failclosed ;;
         apply) cmd_apply "$@" ;;
         ensure) cmd_ensure ;;
         confirm) cmd_confirm ;;
         revert) cmd_revert ;;
-        stop) cmd_stop ;;
+        stop) _dns_lock_or_go; cmd_stop ;;
         status) cmd_status ;;
         log) cmd_log ;;
         test) cmd_test "$@" ;;
+        store-open) _dns_lock && cmd_store_open "$@" ;;
+        store-close) _dns_lock_or_go; cmd_store_close ;;
         _autorevert) _autorevert "${1:-$AUTO_REVERT_SECS}" ;;
         -h | --help | help) usage ;;
         *) err "dns: unknown subcommand: $sub"; usage; exit 64 ;;

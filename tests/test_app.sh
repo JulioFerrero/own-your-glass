@@ -156,3 +156,70 @@ test_the_backstop_still_ends_a_job_that_never_exits() {
     assert_eq "$out" "at 59s: busy=true
 at 61s: busy=false"
 }
+
+# store-open may wait 60 s for another dns.sh run, then replace the sink: a
+# Close queued behind it must not start first.
+test_open_is_not_cut_short_by_the_backstop() {
+    [ -n "$T_NODE" ] || skip "needs node"
+    out=$(_app '
+        await start("store-open");
+        advance(90000); fire(2000); say("at 90s: busy=" + app.busy);
+        advance(31000); fire(2000); await settle(); say("at 121s: busy=" + app.busy);
+    ') || fail "$out"
+    assert_eq "$out" "at 90s: busy=true
+at 121s: busy=false"
+}
+
+# $1: the scenario's last lines; each button of the page is in acts.
+_app_buttons() {
+    acts=$(grep -o 'data-act="[^"]*"' "$OYG_SRC/app/index.html" | cut -d'"' -f2 | tr '\n' ' ')
+    _app "var acts = '$acts'.trim().split(' '); $1"
+}
+
+test_every_button_has_a_command_and_a_label() {
+    [ -n "$T_NODE" ] || skip "needs node"
+    out=$(_app_buttons '
+        acts.forEach(function (a) {
+            if (typeof app.cmdFor(a, "/d") !== "string" || !app.LABEL[a]) say("incomplete: " + a);
+        });
+        say(acts.length + " buttons");
+    ') || fail "$out"
+    assert_not_contains "$out" "incomplete"
+    assert_contains "$out" " buttons"
+}
+
+# The app's command, run with dns.sh replaced by one that exits with $1.
+_store_open_with() {
+    cmd=$(_app_buttons "say(app.cmdFor('store-open', '$T_TMP/d'))") || fail "$cmd"
+    mkdir -p "$T_TMP/d/toolkit/scripts"
+    printf 'echo "dns.sh $*"\nexit %s\n' "$1" >"$T_TMP/d/toolkit/scripts/dns.sh"
+    stub luna-send
+    sh -c "$cmd" >"$T_TMP/out" 2>&1
+}
+
+test_open_starts_the_lg_store_once_it_is_unblocked() {
+    [ -n "$T_NODE" ] || skip "needs node"
+    _store_open_with 0 || fail "the command failed: $(cat "$T_TMP/out")"
+    assert_contains "$(cat "$T_TMP/out")" "dns.sh store-open 15"
+    assert_eq "$(calls)" 'luna-send -n 1 luna://com.webos.applicationManager/launch {"id":"com.webos.app.discovery"}'
+}
+
+test_open_does_not_start_the_lg_store_when_unblocking_fails() {
+    [ -n "$T_NODE" ] || skip "needs node"
+    _store_open_with 1 && fail "the command hid the failure"
+    assert_eq "$(calls)" ""
+}
+
+test_the_lg_store_buttons_run_dns_sh() {
+    [ -n "$T_NODE" ] || skip "needs node"
+    out=$(_app_buttons '
+        say(acts.indexOf("store-open") >= 0 && acts.indexOf("store-close") >= 0);
+        say(app.cmdFor("store-open", "/d"));
+        say(app.cmdFor("store-close", "/d"));
+        say(/15 minutes and starts it/.test(app.hintFor("store-open")) && /security\.lgtvsdp\.com/.test(app.hintFor("store-open")) && !/blank/.test(app.hintFor("store-open")));
+    ') || fail "$out"
+    assert_eq "$out" "true
+sh /d/toolkit/scripts/dns.sh store-open 15 && luna-send -n 1 luna://com.webos.applicationManager/launch '{\"id\":\"com.webos.app.discovery\"}' </dev/null
+sh /d/toolkit/scripts/dns.sh store-close
+true"
+}
