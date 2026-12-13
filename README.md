@@ -107,6 +107,8 @@ Prefer the command line? [Install (on the TV)](#install-on-the-tv) below covers 
 
 **Before you start**, check whether your rooting chain needs LG's **Developer Mode** app. With the chains above it conflicts with rooting and Homebrew Channel replaces it, so uninstall it if it is present. On some newer firmware (reported on webOS 11, see [#14](https://github.com/JulioFerrero/own-your-glass/issues/14)) Homebrew Channel is installed into `/media/developer`, a mount that exists only while the Developer Mode app is installed and signed in. There, removing the app deletes Homebrew Channel and root at the next reboot, so keep it.
 
+Keeping the app is not always enough. On webOS 11 ([#14](https://github.com/JulioFerrero/own-your-glass/issues/14)) LG checks the Developer Mode session at boot, and when it rejects the session it deletes `/var/luna/preferences/devmode_enabled`. Without that file the TV stops loading developer apps, Homebrew Channel included. The issue has the steps that bring them back and a boot hook that keeps the file in place.
+
 **After rooting**, Homebrew Channel is installed automatically. In Homebrew Channel → Settings, **enable the SSH server**. **Leave Telnet off** — `telnetd` ships as an unauthenticated root shell on the LAN, and the [`policy` module](docs/DOCUMENTATION.md#consent--update-blocker-neutralisation-the-policy-module) maintains the flag that keeps it off.
 
 **First login**, from your computer:
