@@ -416,8 +416,8 @@ pulls, and 1.25 fails the same ways 1.24.1 does (`$((8#..))`, `ls --long-options
 are also run on webOS 4's own 1.24.1.
 
 ```sh
-sh tests/all.sh     # everything, about 2.5 minutes
-sh tests/run.sh     # this shell only, about 35 seconds
+sh tests/all.sh     # everything, about 3 minutes
+sh tests/run.sh     # this shell only, about 45 seconds
 ```
 
 `OYG_TEST_CONTAINER=1` turns on the tests that build a TV-shaped filesystem at real paths

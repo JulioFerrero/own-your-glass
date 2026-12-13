@@ -113,6 +113,15 @@ t_alive() {
     case $(cat "/proc/$1/stat" 2>/dev/null) in *") Z "*) return 1 ;; esac
 }
 
+t_wait_for() {
+    _w_n=0
+    until ls $1 >/dev/null 2>&1; do
+        _w_n=$((_w_n + 1))
+        [ "$_w_n" -lt 10 ] || fail "waited 10 s for $1"
+        sleep 1
+    done
+}
+
 file_mode() {
     stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"
 }

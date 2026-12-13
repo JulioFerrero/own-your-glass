@@ -15,6 +15,9 @@ run_file() {
     _f_name=$(basename "$1" .sh)
     # shellcheck disable=SC2013 # function names have no spaces
     for _f_t in $(sed -n 's/^\(test_[A-Za-z0-9_]*\)[[:space:]]*()[[:space:]]*{.*/\1/p' "$1"); do
+        if [ -e "$results/stopping" ] || [ ! -d "$results" ]; then
+            break
+        fi
         # shellcheck source=/dev/null
         if _f_out=$( (. "$T_DIR/lib.sh" && . "$1" && t_setup && "$_f_t") 2>&1 ); then
             case $_f_out in
@@ -36,7 +39,15 @@ run_file() {
 
 results=$(mktemp -d "${TMPDIR:-/tmp}/oyg-run.XXXXXX") || exit 1
 trap 'rm -rf "$results"' EXIT
-trap 'exit 130' HUP INT TERM
+# A job started with & ignores Ctrl-C in a script: the test files still
+# running see the flag and stop before their next test. bash runs no trap
+# while another one runs, so the waiting is left to the main flow.
+stop() {
+    : >"$results/stopping"
+    trap 'exit 130' HUP INT TERM
+    printf 'run.sh: stopping once the tests running now have ended (again: stop without waiting)\n' >&2
+}
+trap stop HUP INT TERM
 
 # In a container the files share the real TV paths, so one at a time there.
 n=0
@@ -49,6 +60,11 @@ for f in "$@"; do
     fi
 done
 wait
+if [ -e "$results/stopping" ]; then
+    wait
+    exit 130
+fi
+trap 'exit 130' HUP INT TERM
 
 pass=0 fail=0 skipped=0
 i=0
