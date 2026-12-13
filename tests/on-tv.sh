@@ -8,8 +8,8 @@
 #   reboot     reboot and wait for the boot hook (OYG_TV_SCREEN_OFF=1: screen off after)
 # Logs, and a backup of the toolkit's state taken before the first step that
 # changes the TV, go to $OYG_TV_LOGS (a new temp folder by default).
-# While a video app is on screen, steps that change the TV refuse to run
-# (someone may be watching) unless OYG_TV_FORCE=1.
+# Steps that change the TV refuse to run while a video app is on screen, or
+# when the screen cannot be read, unless OYG_TV_FORCE=1.
 
 set -u
 case ${1:-} in
@@ -39,10 +39,11 @@ guard() {
     tv 'luna-send -n 1 -w 5000 -f luna://com.webos.service.tvpower/power/getPowerState "{}" </dev/null
         luna-send -n 1 -w 5000 -f luna://com.webos.applicationManager/getForegroundAppInfo "{}" </dev/null' \
         >"$LOGS/screen.json" 2>/dev/null
-    grep -q '"state": *"Screen Off"' "$LOGS/screen.json" && return 0
+    grep -qE '"state": *"(Screen Off|Active Standby)"' "$LOGS/screen.json" && return 0
     app=$(sed -n 's/.*"appId": *"\([^"]*\)".*/\1/p' "$LOGS/screen.json")
     case $app in
-        "" | com.webos.app.home | "$APPID") return 0 ;;
+        "") die "cannot tell what is on screen (OYG_TV_FORCE=1 runs anyway)" ;;
+        com.webos.app.home | "$APPID") return 0 ;;
     esac
     die "$app is on screen and someone may be watching (OYG_TV_FORCE=1 runs anyway)"
 }
@@ -115,12 +116,16 @@ install_app() {
     sha=$(shasum -a 256 "$REPO/dist/$ipk" | awk '{ print $1 }')
     # The TV fetches the package from this computer, at the address it sees us on.
     me=$(tv 'echo ${SSH_CLIENT%% *}')
+    case $me in
+        *:*) host="[$me]" ;;
+        *) host=$me ;;
+    esac
     port=${OYG_TV_PORT:-8765}
     python3 -m http.server "$port" --bind "$me" --directory "$REPO/dist" >"$LOGS/http.log" 2>&1 &
     server=$!
     sleep 1
-    kill -0 "$server" 2>/dev/null || die "cannot serve on $me:$port: $LOGS/http.log"
-    tv sh -s -- "http://$me:$port/$ipk" "$sha" "$APPID" >"$LOGS/install.log" 2>&1 <<'EOF'
+    kill -0 "$server" 2>/dev/null || die "cannot serve on $host:$port: $LOGS/http.log"
+    tv sh -s -- "http://$host:$port/$ipk" "$sha" "$APPID" >"$LOGS/install.log" 2>&1 <<'EOF'
 out=/tmp/oyg-on-tv-install.$$
 luna-send -w 180000 -n 100 -f luna://org.webosbrew.hbchannel.service/install \
     "{\"id\":\"$3\",\"ipkUrl\":\"$1\",\"ipkHash\":\"$2\",\"subscribe\":true}" </dev/null >"$out" 2>&1 &
@@ -148,9 +153,11 @@ EOF
 
 status() {
     tv "sh $ROOT/scripts/status-fast.sh" >"$LOGS/status.log" 2>&1
-    say "status: $(grep -c '|OK|' "$LOGS/status.log") OK"
+    rc=$?
+    say "status: $(grep -c '|OK|' "$LOGS/status.log") OK, ssh exit $rc"
     grep -vE '\|(OK|HEADER)\|' "$LOGS/status.log" | sed 's/^/    /'
-    ! grep -q '|FAIL|' "$LOGS/status.log"
+    [ "$rc" = "0" ] && grep -q '^[A-Z0-9_]*|[A-Z]*|' "$LOGS/status.log" &&
+        ! grep -q '|FAIL|' "$LOGS/status.log"
 }
 
 screen_off() {
@@ -187,6 +194,7 @@ reboot_tv() {
 command -v node >/dev/null 2>&1 || die "needs node, to read the app's commands"
 server=""
 trap '[ -z "$server" ] || kill "$server" 2>/dev/null' EXIT
+trap 'exit 130' HUP INT TERM
 tv true || die "cannot reach $TV over ssh"
 say "logs: $LOGS"
 for step in "$@"; do
