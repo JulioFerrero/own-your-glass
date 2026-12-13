@@ -74,11 +74,12 @@
   button.primary.focus .hint{color:#4a3a17}
   button.warnkey.focus{border-color:var(--bad);background:#2f1a18;
     box-shadow:inset 0 0 0 4px rgba(226,100,90,.35)}
-  .groupname{font-size:26px;color:var(--muted);margin:20px 0 12px}
-  /* Pair keys carry no hint (the console explains the focused key), so the
-     column fits without scrolling Restore network away. */
+  .keys.rescue{margin-top:24px}
+  /* Only Restore network carries a hint (the console explains the focused
+     key, and Apply has the focus at start), so the column fits without
+     scrolling Restore network away. */
   .pair{display:grid;grid-template-columns:minmax(0,1fr) 1fr 1fr;gap:18px;
-    align-items:center;margin-top:14px}
+    align-items:center;margin-top:10px}
   .pair .pairname{font-size:26px;color:var(--muted)}
 
   @supports not (display:grid){
@@ -96,6 +97,7 @@
     .pair{display:flex}
     .pair > *{flex:0 1 calc((100% - 36px) / 3);min-width:0}
     .pair button{margin-left:18px}
+    .keys.rescue{margin-top:6px}
   }
 
   .console{border-top:2px solid var(--rule);padding:18px 0 24px;height:236px;
@@ -146,10 +148,9 @@
 
     <div class="col right">
       <div class="keys">
-        <button class="primary wide" data-act="apply">Apply hardening
-          <span class="hint">installs the toolkit and locks the TV down</span></button>
-        <button data-act="check">Check again<span class="hint">re-read the status</span></button>
-        <button data-act="revert-all">Undo hardening<span class="hint">revert every change</span></button>
+        <button class="primary wide" data-act="apply">Apply hardening</button>
+        <button data-act="check">Check again</button>
+        <button data-act="revert-all">Undo hardening</button>
       </div>
       <div class="pair">
         <span class="pairname">DNS blocking</span>
@@ -157,14 +158,18 @@
         <button data-act="dns-off">Turn off</button>
       </div>
       <div class="pair">
+        <span class="pairname">LG store</span>
+        <button data-act="store-open">Open</button>
+        <button data-act="store-close">Close</button>
+      </div>
+      <div class="pair">
         <span class="pairname">Home screen</span>
         <button data-act="home-clean">Clean</button>
         <button data-act="home-stock">Stock</button>
       </div>
-      <div class="groupname">If the network breaks</div>
-      <div class="keys">
+      <div class="keys rescue">
         <button class="wide warnkey" data-act="restore-net">Restore network
-          <span class="hint">works with no connection</span></button>
+          <span class="hint">if the network breaks: works with no connection</span></button>
       </div>
     </div>
   </div>
@@ -198,6 +203,7 @@ var PLAIN = {
 var STATE_WORD = { ok: "ok", warn: "note", fail: "problem" };
 var LABEL = { apply: "Apply hardening", check: "Check again", "revert-all": "Undo hardening",
   "dns-on": "DNS blocking: turn on", "dns-off": "DNS blocking: turn off",
+  "store-open": "LG store: open for 15 minutes", "store-close": "LG store: close",
   "home-clean": "Home screen: clean", "home-stock": "Home screen: stock",
   "restore-net": "Restore network" };
 var HINT = {
@@ -206,6 +212,8 @@ var HINT = {
   "revert-all": "Runs oyg restore: every change this toolkit made is undone.",
   "dns-on": "Starts the DNS sinkhole and points the TV's lookups at it.",
   "dns-off": "Stops the DNS sinkhole and restores normal DNS.",
+  "store-open": "Unblocks the LG store for 15 minutes and starts it, then blocks it again by itself. Meanwhile the store's hosts reach LG (nextlgsdp.com, lgwebostv.com, security.lgtvsdp.com, ngfts and eic-gfts.tv.wiselg.com), and they carry the TV's ID.",
+  "store-close": "Blocks the LG store again now, before the 15 minutes are up. A store page that already loaded can keep working for a few minutes, until its connections to LG close.",
   "restore-net": "Puts networking back to stock. Works with no connection.",
   "home-clean": "Turns the home into a wallpaper with your apps docked underneath: the quick cards and recommendation shelves go, the banner area shows the own-your-glass wallpaper. The Recent inputs row goes too: use the Live TV tile or the input button. Kept at every boot.",
   "home-stock": "Puts LG's own home screen layout back. Ad settings and hidden apps stay as they are."
@@ -477,6 +485,8 @@ function cmdFor(act, dir) {
     "revert-all":  "OYG_NETWORK_BLOCK=1 OYG_NETWORK_STRICT=1 OYG_NETWORK_IPBLOCK=1 OYG_DNS_OVERRIDE=1 OYG_DNS_RESOLVER=1 sh " + ROOT + "/oyg restore",
     "dns-on":      "sh " + T + "/scripts/dns.sh start && if grep -q '^network.variant_c=1' " + ROOT + "/state; then sh " + T + "/scripts/go-c.sh </dev/null; fi",
     "dns-off":     "sh " + T + "/scripts/dns.sh stop",
+    "store-open":  "sh " + T + "/scripts/dns.sh store-open 15 && luna-send -n 1 luna://com.webos.applicationManager/launch '{\"id\":\"com.webos.app.discovery\"}' </dev/null",
+    "store-close": "sh " + T + "/scripts/dns.sh store-close",
     "home-clean":  "OYG_LAUNCHER=1 OYG_LAUNCHER_TRIM=1 sh " + T + "/oyg harden --only launcher",
     "home-stock":  "OYG_LAUNCHER=1 OYG_LAUNCHER_TRIM=0 sh " + T + "/oyg harden --only launcher",
     "restore-net": "sh " + T + "/scripts/recover-network.sh"
@@ -514,7 +524,7 @@ function run(act) {
       follow();
       /* a backstop in case @@EXIT never reaches the log */
       busyUntil = Date.now() + ((act === "apply" || act === "revert-all") ? 600000 :
-                                /^home-/.test(act) ? 120000 : 60000);
+                                (/^home-/.test(act) || act === "store-open") ? 120000 : 60000);
     });
   });
 }

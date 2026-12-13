@@ -7,7 +7,7 @@
 
 _nslookup_answers='
 case $host in
-    es.nextlgsdp.com) addrs="0.0.0.0 ::" ;;
+    es.nextlgsdp.com|probe.own-your-glass.invalid) addrs="0.0.0.0 ::" ;;
     www.youtube.com|pub.example) addrs="93.184.216.34 2606:2800::1" ;;
     priv.example) addrs="10.0.0.5" ;;
     *) echo "nslookup: can'"'"'t resolve '"'"'$host'"'"'" >&2; exit 1 ;;
@@ -109,7 +109,7 @@ test_the_sink_probe_asks_node_not_nslookup() {
     sink_node
     : >"$T_TMP/sink_up"
     oyg_sink_probe "$RESOLVER" 127.0.0.2 53 || fail "probe failed with the sink up"
-    assert_contains "$(calls)" "node $RESOLVER --probe 127.0.0.2 53 es.nextlgsdp.com"
+    assert_contains "$(calls)" "node $RESOLVER --probe 127.0.0.2 53 probe.own-your-glass.invalid"
     assert_not_contains "$(calls)" "nslookup"
     rm -f "$T_TMP/sink_up"
     ! oyg_sink_probe "$RESOLVER" 127.0.0.2 53 || fail "probe passed with the sink down"
@@ -160,6 +160,16 @@ test_default_path_check_works_on_newer_busybox() {
     _load_dns
     nslookup_new
     _verify_default_path || fail "blocked 0.0.0.0, allowed 93.184.216.34 should pass"
+}
+
+# Without STRICT, or while the LG store is open, es.nextlgsdp.com resolves.
+test_default_path_check_needs_only_the_sinks_own_name_blocked() {
+    _load_dns
+    # shellcheck disable=SC2016 # expanded by the stub
+    stub nslookup 'case $1 in probe.own-your-glass.invalid) a="0.0.0.0 ::" ;; *) a=93.184.216.34 ;; esac
+printf "Server:\t\t9.9.9.9\nAddress:\t9.9.9.9#53\n\nName:\t%s\n" "$1"
+for x in $a; do echo "Address: $x"; done'
+    _verify_default_path || fail "the check failed with the sink answering its own name"
 }
 
 test_dns_test_command_queries_without_options() {
@@ -324,11 +334,260 @@ test_the_upstream_fallback_outlives_a_start_without_it() {
     assert_contains "$(cat "$RESOLV_SRC")" "nameserver 192.0.2.1"
 }
 
+# $@: the sink's argv after node and the script.
 _sink_with() {
     mkdir -p "$OYG_ROOT"
     sink=$(t_sleeper)
     _cmdline "$sink" node "$RESOLVER" "$@"
     echo "$sink" >"$STATE_PID"
+}
+
+# A sink that reads the window, in the lookup path, with STRICT's store rules.
+_store_ready() {
+    sink_node
+    : >"$T_TMP/sink_up"
+    _resolver_rev() { echo 0123456789ab; }
+    _sink_with --bind 127.0.0.2 --open "$OYG_ROOT/dns-open" --rev 0123456789ab "$@"
+    state_put dns.applied 1
+    printf '0.0.0.0 nextlgsdp.com\n::1 nextlgsdp.com\n0.0.0.0 lgwebostv.com\n' >"$HOSTS_FILE"
+}
+
+_open_until() {
+    awk 'NR == 1 { print $1 }' "$OYG_ROOT/dns-open"
+}
+
+# Country hosts (de., ca.nextlgsdp.com) stay out: /etc/hosts lists them, and
+# libc reads it before it asks the sink.
+test_store_open_holds_the_store_hosts_open_for_15_minutes() {
+    _load_dns
+    _store_ready
+    printf '0.0.0.0 nextlgsdp.com\n0.0.0.0 de.nextlgsdp.com\n0.0.0.0 lgwebostv.com\n' >"$HOSTS_FILE"
+    now=$(date +%s)
+    cmd_store_open >"$T_TMP/out" 2>&1 || fail "store-open failed: $(cat "$T_TMP/out")"
+    assert_eq "$(awk '{ print $2 }' "$OYG_ROOT/dns-open" | sort | tr '\n' ' ')" \
+        "eic-gfts.tv.wiselg.com lgwebostv.com nextlgsdp.com ngfts.tv.wiselg.com security.lgtvsdp.com "
+    assert_eq "$(awk '{ print $1 }' "$OYG_ROOT/dns-open" | sort -u | wc -l | tr -d ' ')" "1" "one closing time"
+    left=$(($(_open_until) - now - 900))
+    [ "$left" -ge 0 ] && [ "$left" -le 2 ] || fail "open until $(_open_until), now $now"
+    assert_eq "$(ls "$OYG_ROOT" | grep -c '^dns-open.')" "0" "a temp file was left behind"
+    assert_contains "$(cat "$T_TMP/out")" "LG store open for 15 minutes"
+}
+
+test_store_open_takes_the_minutes_asked() {
+    _load_dns
+    _store_ready
+    now=$(date +%s)
+    cmd_store_open 5 >"$T_TMP/out" 2>&1 || fail "store-open 5 failed: $(cat "$T_TMP/out")"
+    left=$(($(_open_until) - now - 300))
+    [ "$left" -ge 0 ] && [ "$left" -le 2 ] || fail "open until $(_open_until), now $now"
+    cmd_store_open 08 >"$T_TMP/out" 2>&1 || fail "store-open 08 failed: $(cat "$T_TMP/out")"
+    left=$(($(_open_until) - now - 480))
+    [ "$left" -ge 0 ] && [ "$left" -le 2 ] || fail "08: open until $(_open_until), now $now"
+}
+
+test_store_open_refuses_minutes_outside_1_to_60() {
+    _load_dns
+    _store_ready
+    for m in 0 61 5m -3 1.5 100 99999999999999999999; do
+        cmd_store_open "$m" >"$T_TMP/out" 2>&1
+        assert_eq "$?" "64" "store-open $m"
+        assert_contains "$(cat "$T_TMP/out")" "1 to 60"
+    done
+    [ ! -e "$OYG_ROOT/dns-open" ] || fail "a refused store-open opened the store"
+}
+
+test_store_open_with_dns_blocking_off_opens_nothing() {
+    _load_dns
+    mkdir -p "$OYG_ROOT"
+    cmd_store_open >"$T_TMP/out" 2>&1 || fail "store-open failed: $(cat "$T_TMP/out")"
+    assert_contains "$(cat "$T_TMP/out")" "DNS blocking is off"
+    [ ! -e "$OYG_ROOT/dns-open" ] || fail "store-open wrote a window with no sink"
+}
+
+test_store_open_replaces_a_sink_too_old_for_the_window() {
+    _load_dns
+    _store_ready
+    _cmdline "$sink" node "$RESOLVER" --bind 127.0.0.2 --hosts "$OYG_ROOT/hosts"
+    old=$sink
+    _start_resolver() { echo started >>"$T_TMP/started"; }
+    cmd_store_open >"$T_TMP/out" 2>&1 || fail "store-open failed: $(cat "$T_TMP/out")"
+    ! t_alive "$old" || fail "the old sink still runs"
+    assert_eq "$(cat "$T_TMP/started")" "started"
+    [ -s "$OYG_ROOT/dns-open" ] || fail "no window after the new sink started"
+}
+
+# The old sink is gone by then: the override alone would leave no DNS at all.
+test_store_open_hands_dns_back_when_the_new_sink_does_not_start() {
+    _load_dns
+    _store_ready
+    _cmdline "$sink" node "$RESOLVER" --bind 127.0.0.2
+    _start_resolver() { return 1; }
+    cmd_revert() { echo reverted >>"$T_TMP/reverted"; }
+    cmd_store_open >"$T_TMP/out" 2>&1 && fail "store-open passed with no sink"
+    assert_eq "$(cat "$T_TMP/reverted" 2>/dev/null)" "reverted"
+    assert_contains "$(cat "$T_TMP/out")" "DNS blocking is off"
+    [ ! -e "$OYG_ROOT/dns-open" ] || fail "store-open wrote a window with no sink"
+}
+
+test_start_hands_dns_back_when_the_new_sink_does_not_start() {
+    _load_dns
+    sink_node
+    : >"$T_TMP/sink_up"
+    _sink_with --bind 127.0.0.2
+    _start_resolver() { return 1; }
+    cmd_revert() { echo reverted >>"$T_TMP/reverted"; }
+    cmd_apply() { echo applied >>"$T_TMP/reverted"; }
+    cmd_start >"$T_TMP/out" 2>&1 && fail "start passed with no sink"
+    assert_eq "$(cat "$T_TMP/reverted" 2>/dev/null)" "reverted"
+}
+
+# A pid file outlives a reboot and can name any process.
+test_start_keeps_a_sink_it_cannot_tell_from_its_pid_file() {
+    _load_dns
+    sink_node
+    : >"$T_TMP/sink_up"
+    _sink_with
+    _cmdline "$sink" /usr/sbin/connmand -n
+    _start_resolver() { echo started >>"$T_TMP/started"; }
+    cmd_apply() { :; }
+    cmd_start >"$T_TMP/out" 2>&1 || fail "start failed: $(cat "$T_TMP/out")"
+    [ ! -e "$T_TMP/started" ] || fail "start replaced a sink it could not see"
+    t_alive "$sink" || fail "start killed pid $sink"
+    [ -e "$STATE_PID" ] || fail "start dropped the pid file"
+}
+
+# Under Variant C a revert leaves the sink on 127.0.0.1:53, where LG's daemons
+# still ask.
+test_store_open_follows_a_running_sink_even_with_the_override_off() {
+    _load_dns
+    _store_ready
+    state_put dns.applied 0
+    cmd_store_open >"$T_TMP/out" 2>&1 || fail "store-open failed: $(cat "$T_TMP/out")"
+    [ -s "$OYG_ROOT/dns-open" ] || fail "no window although a sink still runs"
+}
+
+test_store_open_keeps_an_old_sink_it_cannot_replace() {
+    for case in no-node no-script; do
+        _load_dns
+        _store_ready
+        _cmdline "$sink" node "$RESOLVER" --bind 127.0.0.2
+        if [ "$case" = no-node ]; then
+            have() { [ "$1" != node ]; }
+        else
+            RESOLVER=$T_TMP/missing/dnssink.js
+        fi
+        _start_resolver() { echo started >>"$T_TMP/started"; }
+        cmd_store_open >"$T_TMP/out" 2>&1 && fail "$case: store-open passed"
+        t_alive "$sink" || fail "$case: store-open stopped a sink it could not replace"
+        [ ! -e "$T_TMP/started" ] || fail "$case: store-open started a sink"
+        unset -f have 2>/dev/null
+        kill "$sink" 2>/dev/null
+    done
+}
+
+# SAFE blocks lgtvsdp.com: without the licence host no app installs (#9).
+test_store_open_works_with_the_safe_list_alone() {
+    _load_dns
+    _store_ready
+    printf '0.0.0.0 lgtvsdp.com\n::1 lgtvsdp.com\n0.0.0.0 doubleclick.net\n' >"$HOSTS_FILE"
+    cmd_store_open >"$T_TMP/out" 2>&1 || fail "store-open failed: $(cat "$T_TMP/out")"
+    assert_contains "$(cat "$OYG_ROOT/dns-open" 2>/dev/null)" " security.lgtvsdp.com"
+}
+
+test_store_open_without_the_strict_list_opens_nothing() {
+    _load_dns
+    _store_ready
+    printf '0.0.0.0 doubleclick.net\n0.0.0.0 ibs.nextlgsdp.com\n' >"$HOSTS_FILE"
+    cmd_store_open >"$T_TMP/out" 2>&1 || fail "store-open failed: $(cat "$T_TMP/out")"
+    assert_contains "$(cat "$T_TMP/out")" "not blocked"
+    [ ! -e "$OYG_ROOT/dns-open" ] || fail "store-open wrote a window for a store that is not blocked"
+}
+
+test_store_close_blocks_the_store_again() {
+    _load_dns
+    _store_ready
+    cmd_store_open >/dev/null 2>&1
+    cmd_store_close >"$T_TMP/out" 2>&1 || fail "store-close failed: $(cat "$T_TMP/out")"
+    [ ! -e "$OYG_ROOT/dns-open" ] || fail "the window is still there"
+    assert_contains "$(cat "$T_TMP/out")" "LG store blocked again"
+}
+
+test_stop_closes_the_store_window() {
+    _load_dns
+    _sink_with --open "$OYG_ROOT/dns-open"
+    echo "$(($(date +%s) + 600)) nextlgsdp.com" >"$OYG_ROOT/dns-open"
+    cmd_stop >"$T_TMP/out" 2>&1
+    [ ! -e "$OYG_ROOT/dns-open" ] || fail "dns.sh stop left the store open"
+}
+
+# A boot, the watchdog or Turn on: the boot hook skips failclosed when the
+# network module was never applied.
+test_a_new_sink_starts_with_the_store_shut() {
+    _load_dns
+    mkdir -p "$OYG_ROOT"
+    echo "$(($(date +%s) + 600)) nextlgsdp.com" >"$OYG_ROOT/dns-open"
+    OYG_DNS_UPSTREAM=192.0.2.53
+    # shellcheck disable=SC2016 # expanded by the stub
+    stub node '[ "$2" = "--probe" ] && exit 0; exec sleep 30'
+    _start_resolver >"$T_TMP/out" 2>&1 || fail "the sink did not start: $(cat "$T_TMP/out")"
+    kill "$(cat "$STATE_PID")" 2>/dev/null
+    [ ! -e "$OYG_ROOT/dns-open" ] || fail "a new sink found the store open"
+}
+
+test_start_replaces_a_sink_too_old_for_the_window() {
+    _load_dns
+    sink_node
+    : >"$T_TMP/sink_up"
+    _sink_with --bind 127.0.0.2 --hosts "$OYG_ROOT/hosts"
+    old=$sink
+    _start_resolver() { echo started >>"$T_TMP/started"; }
+    cmd_apply() { :; }
+    cmd_start >"$T_TMP/out" 2>&1 || fail "start failed: $(cat "$T_TMP/out")"
+    ! t_alive "$old" || fail "the old sink still runs"
+    assert_eq "$(cat "$T_TMP/started")" "started"
+}
+
+test_start_keeps_a_sink_running_the_current_dnssink() {
+    _load_dns
+    sink_node
+    : >"$T_TMP/sink_up"
+    _resolver_rev() { echo 0123456789ab; }
+    _sink_with --bind 127.0.0.2 --open "$OYG_ROOT/dns-open" --rev 0123456789ab
+    _start_resolver() { echo started >>"$T_TMP/started"; }
+    cmd_apply() { :; }
+    cmd_start >"$T_TMP/out" 2>&1 || fail "start failed: $(cat "$T_TMP/out")"
+    t_alive "$sink" || fail "start stopped a sink that was up to date"
+    [ ! -e "$T_TMP/started" ] || fail "start started a second sink"
+}
+
+# A sink keeps the code it started with, so after an update Apply would leave
+# the old one running until a reboot.
+test_start_replaces_a_sink_running_an_older_dnssink() {
+    _load_dns
+    sink_node
+    : >"$T_TMP/sink_up"
+    _resolver_rev() { echo 0123456789ab; }
+    _sink_with --bind 127.0.0.2 --open "$OYG_ROOT/dns-open" --rev ba9876543210
+    old=$sink
+    _start_resolver() { echo started >>"$T_TMP/started"; }
+    cmd_apply() { :; }
+    cmd_start >"$T_TMP/out" 2>&1 || fail "start failed: $(cat "$T_TMP/out")"
+    ! t_alive "$old" || fail "the old sink still runs"
+    assert_eq "$(cat "$T_TMP/started")" "started"
+    assert_contains "$(cat "$T_TMP/out")" "older dnssink.js"
+}
+
+test_without_md5sum_a_sink_that_reads_the_window_stays() {
+    _load_dns
+    sink_node
+    : >"$T_TMP/sink_up"
+    _resolver_rev() { :; }
+    _sink_with --bind 127.0.0.2 --open "$OYG_ROOT/dns-open"
+    _start_resolver() { echo started >>"$T_TMP/started"; }
+    cmd_apply() { :; }
+    cmd_start >"$T_TMP/out" 2>&1 || fail "start failed: $(cat "$T_TMP/out")"
+    t_alive "$sink" || fail "start stopped a sink it could not compare"
+    [ ! -e "$T_TMP/started" ] || fail "start started a second sink"
 }
 
 # A fake rollback-c.sh that records how it was called; Variant C counts as
@@ -361,6 +620,27 @@ test_a_revert_while_the_sink_runs_keeps_variant_c() {
     [ -e "$OYG_ROOT/dns.bind" ] || fail "revert dropped dns.bind under a running sink"
 }
 
+# watch-wake runs start when the TV wakes, at its busiest: one missed probe
+# under load is not a death (watch-dns.sh waits for two).
+test_start_gives_a_sink_that_misses_one_probe_another_chance() {
+    _load_dns
+    _store_ready
+    stub node 'if [ "$2" = "--probe" ]; then [ -f "$T_TMP/missed" ] && exit 0; : >"$T_TMP/missed"; exit 1; fi'
+    _start_resolver() { echo started >>"$T_TMP/started"; }
+    cmd_apply() { :; }
+    cmd_start >"$T_TMP/out" 2>&1 || fail "start failed: $(cat "$T_TMP/out")"
+    t_alive "$sink" || fail "start replaced a sink that missed one probe"
+    [ ! -e "$T_TMP/started" ] || fail "start started a second sink"
+}
+
+test_store_open_gives_a_sink_that_misses_one_probe_another_chance() {
+    _load_dns
+    _store_ready
+    stub node 'if [ "$2" = "--probe" ]; then [ -f "$T_TMP/missed" ] && exit 0; : >"$T_TMP/missed"; exit 1; fi'
+    cmd_store_open >"$T_TMP/out" 2>&1 || fail "store-open failed: $(cat "$T_TMP/out")"
+    [ -s "$OYG_ROOT/dns-open" ] || fail "no window after one missed probe"
+}
+
 # stop reverts while the sink still holds 127.0.0.1:53, and undoes Variant C
 # once it has let go.
 test_stop_undoes_variant_c_once_the_sink_is_gone() {
@@ -370,4 +650,174 @@ test_stop_undoes_variant_c_once_the_sink_is_gone() {
     cmd_stop >"$T_TMP/out" 2>&1
     assert_eq "$(cat "$T_TMP/rolled" 2>/dev/null)" "rollback NO_SINK=1"
     ! t_alive "$sink" || fail "the sink still runs"
+}
+
+# Close and Turn off must act even when a run hangs: they wait for the lock,
+# then go ahead without it.
+test_store_close_and_stop_wait_for_the_lock_then_go_ahead() {
+    _load_dns
+    DNS_LOCK=$T_TMP/dns.lock
+    DNS_LOCK_WAIT=1
+    cmd_store_close() { echo "store-close $([ -d "$DNS_LOCK" ] && cat "$DNS_LOCK/pid")" >>"$T_TMP/ran"; }
+    cmd_stop() { echo "stop $([ -d "$DNS_LOCK" ] && cat "$DNS_LOCK/pid")" >>"$T_TMP/ran"; }
+    mkdir "$DNS_LOCK"
+    holder=$(t_sleeper)
+    echo "$holder" >"$DNS_LOCK/pid"
+    (main store-close) >"$T_TMP/out" 2>&1 || fail "store-close failed: $(cat "$T_TMP/out")"
+    (main stop) >>"$T_TMP/out" 2>&1 || fail "stop failed: $(cat "$T_TMP/out")"
+    assert_contains "$(cat "$T_TMP/out")" "going ahead"
+    assert_eq "$(cat "$T_TMP/ran")" "store-close $holder
+stop $holder"
+    assert_eq "$(cat "$DNS_LOCK/pid" 2>/dev/null)" "$holder"
+    kill "$holder"
+    : &
+    gone=$!
+    wait "$gone"
+    echo "$gone" >"$DNS_LOCK/pid"
+    rm "$T_TMP/ran"
+    (main store-close) >"$T_TMP/out" 2>&1 || fail "store-close failed: $(cat "$T_TMP/out")"
+    (main stop) >>"$T_TMP/out" 2>&1 || fail "stop failed: $(cat "$T_TMP/out")"
+    case $(cat "$T_TMP/ran") in
+        "store-close $gone"* | *"
+stop $gone") fail "ran under a lock its holder left: $(cat "$T_TMP/ran")" ;;
+        "store-close "[0-9]*"
+stop "[0-9]*) ;;
+        *) fail "ran without the lock: $(cat "$T_TMP/ran")" ;;
+    esac
+    [ ! -e "$DNS_LOCK" ] || fail "the lock outlived the run"
+}
+
+# The app runs its own toolkit copy, the boot hook and watchers the installed
+# one: each sink is judged by the file it runs, so neither copy undoes the other.
+_sink_of_its_own_copy() {
+    _load_dns
+    command -v md5sum >/dev/null 2>&1 || skip "needs md5sum"
+    sink_node
+    : >"$T_TMP/sink_up"
+    mkdir -p "$T_TMP/app/scripts"
+    echo 'app copy' >"$T_TMP/app/scripts/dnssink.js"
+    _sink_with --bind 127.0.0.2
+    _cmdline "$sink" node "$T_TMP/app/scripts/dnssink.js" --bind 127.0.0.2 --open "$OYG_ROOT/dns-open" \
+        --rev "$(md5sum <"$T_TMP/app/scripts/dnssink.js" | cut -c1-12)"
+    _start_resolver() { echo started >>"$T_TMP/started"; }
+    cmd_apply() { :; }
+}
+
+test_a_sink_whose_own_file_is_unchanged_stays() {
+    _sink_of_its_own_copy
+    cmd_start >"$T_TMP/out" 2>&1 || fail "start failed: $(cat "$T_TMP/out")"
+    t_alive "$sink" || fail "start replaced a sink whose own file is unchanged"
+    [ ! -e "$T_TMP/started" ] || fail "start started a second sink"
+}
+
+test_a_sink_whose_own_file_changed_is_replaced() {
+    _sink_of_its_own_copy
+    echo 'app copy, updated' >"$T_TMP/app/scripts/dnssink.js"
+    cmd_start >"$T_TMP/out" 2>&1 || fail "start failed: $(cat "$T_TMP/out")"
+    ! t_alive "$sink" || fail "the sink still runs its old code"
+    assert_eq "$(cat "$T_TMP/started" 2>/dev/null)" "started"
+}
+
+# A sink that runs but does not answer still holds the port.
+test_start_stops_a_sink_that_does_not_answer_before_starting_another() {
+    _load_dns
+    sink_node
+    _sink_with --bind 127.0.0.2 --open "$OYG_ROOT/dns-open"
+    old=$sink
+    _start_resolver() {
+        if t_alive "$old"; then echo "old still up" >>"$T_TMP/started"; else echo started >>"$T_TMP/started"; fi
+    }
+    cmd_apply() { :; }
+    cmd_start >"$T_TMP/out" 2>&1
+    assert_eq "$(cat "$T_TMP/started")" "started"
+}
+
+test_start_hands_dns_back_when_a_sink_that_does_not_answer_cannot_be_replaced() {
+    _load_dns
+    sink_node
+    _sink_with --bind 127.0.0.2 --open "$OYG_ROOT/dns-open"
+    _start_resolver() { return 1; }
+    cmd_revert() { echo reverted >>"$T_TMP/reverted"; }
+    cmd_apply() { echo applied >>"$T_TMP/reverted"; }
+    cmd_start >"$T_TMP/out" 2>&1 && fail "start passed with no sink"
+    assert_eq "$(cat "$T_TMP/reverted" 2>/dev/null)" "reverted"
+}
+
+# start and store-open stop and start the sink: two at once would kill each
+# other's.
+test_start_and_store_open_wait_for_another_dns_sh_run() {
+    _load_dns
+    DNS_LOCK=$T_TMP/dns.lock
+    DNS_LOCK_WAIT=1
+    cmd_start() { [ -d "$DNS_LOCK" ] && echo "start locked" >>"$T_TMP/ran"; }
+    cmd_store_open() { [ -d "$DNS_LOCK" ] && echo "store-open $*" >>"$T_TMP/ran"; }
+    mkdir "$DNS_LOCK"
+    holder=$(t_sleeper)
+    echo "$holder" >"$DNS_LOCK/pid"
+    (main start) >"$T_TMP/out" 2>&1 && fail "start ran while another run held the lock"
+    (main store-open 5) >>"$T_TMP/out" 2>&1 && fail "store-open ran while another run held the lock"
+    assert_contains "$(cat "$T_TMP/out")" "another dns.sh run still holds"
+    [ ! -e "$T_TMP/ran" ] || fail "ran under someone else's lock: $(cat "$T_TMP/ran")"
+    kill "$holder"
+    # In a container nothing reaps the killed sleeper, and kill -0 still finds
+    # it: a reaped child of this shell is surely gone.
+    : &
+    gone=$!
+    wait "$gone"
+    echo "$gone" >"$DNS_LOCK/pid"
+    (main start) >"$T_TMP/out" 2>&1 || fail "start did not take a lock its holder left: $(cat "$T_TMP/out")"
+    (main store-open 5) >>"$T_TMP/out" 2>&1 || fail "store-open failed: $(cat "$T_TMP/out")"
+    assert_eq "$(cat "$T_TMP/ran")" "start locked
+store-open 5"
+    [ ! -e "$DNS_LOCK" ] || fail "the lock outlived the run"
+}
+
+test_the_revision_is_the_start_of_the_files_md5() {
+    _load_dns
+    command -v md5sum >/dev/null 2>&1 || skip "needs md5sum"
+    printf 'x\n' >"$T_TMP/sink.js"
+    RESOLVER=$T_TMP/sink.js
+    assert_eq "$(_resolver_rev)" "401b30e3b8b5"
+}
+
+test_the_sink_starts_with_the_revision_of_its_file() {
+    _load_dns
+    mkdir -p "$OYG_ROOT"
+    OYG_DNS_UPSTREAM=192.0.2.53
+    _resolver_rev() { echo 0123456789ab; }
+    # shellcheck disable=SC2016 # expanded by the stub
+    stub node '[ "$2" = "--probe" ] && exit 0; exec sleep 30'
+    _start_resolver >"$T_TMP/out" 2>&1 || fail "the sink did not start: $(cat "$T_TMP/out")"
+    kill "$(cat "$STATE_PID")" 2>/dev/null
+    assert_contains "$(calls)" "--rev 0123456789ab"
+}
+
+test_the_sink_starts_with_the_store_window_file() {
+    _load_dns
+    mkdir -p "$OYG_ROOT"
+    OYG_DNS_UPSTREAM=192.0.2.53
+    # shellcheck disable=SC2016 # expanded by the stub
+    stub node '[ "$2" = "--probe" ] && exit 0; exec sleep 30'
+    _start_resolver >"$T_TMP/out" 2>&1 || fail "the sink did not start: $(cat "$T_TMP/out")"
+    kill "$(cat "$STATE_PID")" 2>/dev/null
+    assert_contains "$(calls)" "--open $OYG_ROOT/dns-open"
+}
+
+test_status_says_how_long_the_store_stays_open() {
+    _load_dns
+    mkdir -p "$OYG_ROOT"
+    echo "$(($(date +%s) + 600)) nextlgsdp.com" >"$OYG_ROOT/dns-open"
+    assert_contains "$(cmd_status 2>&1)" "LG store open for 10 more min"
+    rm "$OYG_ROOT/dns-open"
+    assert_not_contains "$(cmd_status 2>&1)" "LG store"
+}
+
+test_store_open_with_a_dead_sink_says_to_wait_for_the_watchdog() {
+    _load_dns
+    _store_ready
+    kill "$sink"
+    rm -f "$STATE_PID"
+    cmd_store_open >"$T_TMP/out" 2>&1 && fail "store-open passed with a dead sink"
+    assert_contains "$(cat "$T_TMP/out")" "the watchdog"
+    assert_not_contains "$(cat "$T_TMP/out")" "DNS blocking is off"
 }

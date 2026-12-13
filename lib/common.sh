@@ -576,21 +576,26 @@ oyg_install_watcher() {
 # name a pid some other process owns after boot, and every run would wait.
 OYG_RUN_LOCK=/tmp/oyg-run.lock
 oyg_run_lock() {
+    oyg_lock_dir "$OYG_RUN_LOCK" 600 "oyg run" || return 1
+    trap 'rm -rf "$OYG_RUN_LOCK"' EXIT
+}
+
+# oyg_lock_dir DIR SECS WHAT: waits up to SECS for DIR, then holds it.
+oyg_lock_dir() {
     _w_n=0
-    while ! mkdir "$OYG_RUN_LOCK" 2>/dev/null; do
-        _w_holder=$(cat "$OYG_RUN_LOCK/pid" 2>/dev/null)
+    while ! mkdir "$1" 2>/dev/null; do
+        _w_holder=$(cat "$1/pid" 2>/dev/null)
         # No pid after 5 s: the holder died between mkdir and writing it.
         if { [ -n "$_w_holder" ] && ! kill -0 "$_w_holder" 2>/dev/null; } \
             || { [ -z "$_w_holder" ] && [ "$_w_n" -ge 5 ]; }; then
-            rm -rf "$OYG_RUN_LOCK"
+            rm -rf "$1"
             continue
         fi
         _w_n=$((_w_n + 1))
-        [ "$_w_n" -ge 600 ] && { err "another oyg run still holds $OYG_RUN_LOCK"; return 1; }
+        [ "$_w_n" -ge "$2" ] && { err "another $3 still holds $1"; return 1; }
         sleep 1
     done
-    printf '%s\n' "$$" >"$OYG_RUN_LOCK/pid"
-    trap 'rm -rf "$OYG_RUN_LOCK"' EXIT
+    printf '%s\n' "$$" >"$1/pid"
 }
 
 OYG_MIN_WEBOS=10
@@ -773,7 +778,14 @@ oyg_dns_answers() {
 # answering 0.0.0.0 is not a failure.
 oyg_sink_probe() {
     have node || return 1
-    node "$1" --probe "$2" "$3" "${4:-es.nextlgsdp.com}" 2>/dev/null
+    node "$1" --probe "$2" "$3" "${4:-probe.own-your-glass.invalid}" 2>/dev/null
+}
+
+# dnssink.js ignores a line more than an hour ahead: so does this.
+oyg_store_window_left() {
+    awk -v now="$(date +%s)" '
+        NF == 2 && $1 ~ /^[0-9]+$/ && $1 > now && $1 - now <= 3600 && $1 > end { end = $1 }
+        END { if (!end) exit 1; print int((end - now + 59) / 60) }' "$OYG_ROOT/dns-open" 2>/dev/null
 }
 
 # Signalling or reloading connmand once took this TV off the network for

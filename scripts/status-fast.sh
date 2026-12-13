@@ -59,6 +59,9 @@ printf 'DNS|OK|upstream %s\n' "${up:-<unknown>}"
 if [ -r "$OYG_ROOT/dns-audit.log" ]; then
     printf 'DNS|OK|%s names blocked so far\n' "$(wc -l < "$OYG_ROOT/dns-audit.log")"
 fi
+if left=$(oyg_store_window_left); then
+    printf 'DNS|WARN|LG store open for %s more min (closes by itself)\n' "$left"
+fi
 
 header MICS "Microphones"
 n=$(awk '$5 ~ /pcmC[01]D[0-9]*c/ { n++ } END { print n + 0 }' /proc/self/mountinfo 2>/dev/null)

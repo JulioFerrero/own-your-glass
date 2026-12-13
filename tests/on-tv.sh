@@ -3,7 +3,8 @@
 #   OYG_TV=root@<tv-ip> sh tests/on-tv.sh install apply status reboot
 # Steps run in order and stop at the first that fails:
 #   install    build the app and install it through Homebrew Channel
-#   <button>   apply check revert-all dns-on dns-off home-clean home-stock restore-net
+#   <button>   apply check revert-all dns-on dns-off store-open store-close
+#              home-clean home-stock restore-net
 #   status     the fast status: every line that is not OK
 #   reboot     reboot and wait for the boot hook (OYG_TV_SCREEN_OFF=1: screen off after)
 # Logs, and a backup of the toolkit's state taken before the first step that
