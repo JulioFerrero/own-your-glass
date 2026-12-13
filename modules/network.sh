@@ -1,19 +1,15 @@
 OYG_MOD_NETWORK=1
 
-# network.sh — outbound mitigation (hosts sinkhole, blackhole routes, per-IP
-# routes, opt-in DNS sinkhole resolver); /etc read-only → bind-mount; no
-# iptables. Emit 0.0.0.0 AND ::1 per domain — AAAA-capable clients bypass the
-#                     block entirely (verified on device: criteo.com
-#                     resolved to 2620:12a:8000::4, doubleclick.net to
-#                     2a00:1450:4003:80b::200e through an IPv4-only
-#                     sinkhole). The IPv6 mirror closes that gap.
-# Details, verification history and findings: docs/FINDINGS.md (F14, F14a-f, F14g, F44)
+# /etc is read-only, so every change is a bind mount; this TV has no netfilter,
+# so there is no iptables. Findings: docs/FINDINGS.md F14, F44, F48.
 
 OYG_ETC=${OYG_ETC:-$OYG_ROOT/etc}
 HOSTS_GEN="$OYG_ROOT/hosts"
 HOSTS_GEN_INSPECT="$OYG_ROOT/hosts.generated"
 HOSTS_TARGET=/etc/hosts
 RESOLV_TARGET=/var/lib/misc/resolv.conf
+DNS_BIND=$(oyg_dns_bind)
+DNS_PORT=53
 
 ROUTES_KEY=network.routes
 RESOLV_ROUTES_KEY=network.resolv_routes
@@ -22,20 +18,33 @@ RESOLV_BACKUP_KEY=network.resolv_backup
 RESOLV_BACKUP_PATH_KEY=network.resolv_target
 
 PUBLIC_RESOLVERS="8.8.8.8 8.8.4.4 1.1.1.1 1.0.0.1 9.9.9.9 208.67.222.222 208.67.220.220"
-# LG servers hardcoded by IP, which DNS never sees (STRICT, F48):
-#   156.147.69.32   firmware update check (http://.../CheckSWAutoUpdate.laf)
-#   165.244.62.249  RemoteOne remote-debug relay (ports 6120/6230/6240)
-#   165.244.99.174  RemoteOne
+# Reached by IP, never through DNS (F48): the firmware update check and the
+# RemoteOne remote-debug relay.
 LG_HARDCODED_IPS="156.147.69.32 165.244.62.249 165.244.99.174"
 
-# -----------------------------------------------------------------------------
-# helpers
-# -----------------------------------------------------------------------------
+# Each file starts SAFE; "# STRICT" and "# SAFE" lines switch the section.
+_mod_network_domains() {
+    for _d_file in "$OYG_ETC/blocklist-upstream-safe.txt" "$OYG_ETC/blocklist-oyg.txt"; do
+        [ -r "$_d_file" ] || continue
+        awk -v want="$1" '
+            FNR == 1 { strict = 0 }
+            { sub(/\r$/, ""); sub(/^[[:space:]]+/, "") }
+            /^#/ {
+                if (index($0, "# STRICT") == 1) strict = 1
+                if (index($0, "# SAFE") == 1) strict = 0
+                next
+            }
+            {
+                d = $0
+                sub(/[[:space:]].*$/, "", d)
+                if (d == "") next
+                if (want == "all" || (want == "safe" && !strict) || (want == "strict" && strict)) print d
+            }' "$_d_file"
+    done | sort -u
+}
 
-# Resolve a domain to its first public IPv4 address over DNS. Not getent:
-# layer 1 answers every blocked name from /etc/hosts with 0.0.0.0 or ::1,
-# and blackholing those (::1 once got through) only clutters the routing
-# table. Sinkhole, loopback and private answers are dropped.
+# Not getent: layer 1 answers every blocked name with 0.0.0.0 or ::1, and
+# blackholing those only clutters the routing table.
 _mod_network_resolve() {
     have nslookup || return 0
     nslookup "$1" 2>/dev/null | oyg_dns_answers | awk '
@@ -45,480 +54,267 @@ _mod_network_resolve() {
         }'
 }
 
-# _mod_network_layer3_strays — drop blackholes for the sinkhole addresses
-# (::1, ::, 0.0.0.0) that older versions added from /etc/hosts answers;
-# they were never recorded, so restore could not remove them. Copies can
-# stack (seen: three of ::1), so delete until none is left.
-_mod_network_layer3_strays() {
-    for r in 0.0.0.0 ::1 ::; do
-        case "$r" in *:*) fam=-6 ;; *) fam=-4 ;; esac
-        n=0
-        while [ $n -lt 10 ] && ip $fam route show type blackhole 2>/dev/null \
-            | awk -v r="$r" '$2 == r { f = 1 } END { exit !f }'; do
-            if [ "$OYG_DRY_RUN" = "1" ]; then
-                printf 'DRY-RUN: ip %s route del blackhole %s\n' "$fam" "$r"
+# Not `ip route get`: on this kernel it fails on a blackhole route
+# ("RTNETLINK answers: Invalid argument").
+_mod_network_blackholed() {
+    ip route show "$1" 2>/dev/null | grep -q blackhole
+}
+
+_mod_network_blackhole() {
+    if oyg_dry; then
+        printf 'DRY-RUN: ip route add blackhole %s\n' "$2"
+        return 0
+    fi
+    if ip route add blackhole "$2" 2>/dev/null; then
+        ok "network: $1 — blackhole $2${3:+ ($3)}"
+        return 0
+    fi
+    warn "network: $1 — failed to add blackhole for $2${3:+ ($3)}"
+    return 1
+}
+
+_mod_network_unblackhole() {
+    _n_rc=0
+    for _n_ip in $(state_get "$2"); do
+        if ! _mod_network_blackholed "$_n_ip"; then
+            ok "network: $1 — $_n_ip already not blackholed"
+        elif oyg_dry; then
+            printf 'DRY-RUN: ip route del blackhole %s\n' "$_n_ip"
+        elif ip route del blackhole "$_n_ip" 2>/dev/null; then
+            ok "network: $1 — removed blackhole $_n_ip"
+        else
+            warn "network: $1 — failed to del blackhole $_n_ip"
+            _n_rc=1
+        fi
+    done
+    state_drop "$2"
+    return $_n_rc
+}
+
+# Added to what earlier runs recorded: after a STRICT run and then a plain
+# one, restore must still remove the STRICT routes.
+_mod_network_remember() {
+    _m_key=$1
+    shift
+    state_put "$_m_key" "$(oyg_words $(state_get "$_m_key") "$@")"
+}
+
+# Older versions blackholed the sinkhole answers themselves without recording
+# them, and the copies stack (seen: three of ::1).
+_mod_network_strays() {
+    for _s_ip in 0.0.0.0 ::1 ::; do
+        case "$_s_ip" in *:*) _s_fam=-6 ;; *) _s_fam=-4 ;; esac
+        _s_n=0
+        while [ $_s_n -lt 10 ] && ip $_s_fam route show type blackhole 2>/dev/null \
+            | awk -v r="$_s_ip" '$2 == r { f = 1 } END { exit !f }'; do
+            if oyg_dry; then
+                printf 'DRY-RUN: ip %s route del blackhole %s\n' "$_s_fam" "$_s_ip"
                 break
             fi
-            ip $fam route del blackhole "$r" 2>/dev/null \
-                || ip $fam route del blackhole "$r" dev lo 2>/dev/null || break
-            n=$((n + 1))
+            ip $_s_fam route del blackhole "$_s_ip" 2>/dev/null \
+                || ip $_s_fam route del blackhole "$_s_ip" dev lo 2>/dev/null || break
+            _s_n=$((_s_n + 1))
         done
-        [ $n -gt 0 ] && ok "network: layer3 — removed $n stray blackhole route(s) for $r (added by an older version)"
+        [ $_s_n -gt 0 ] && ok "network: layer3 — removed $_s_n stray blackhole route(s) for $_s_ip (added by an older version)"
     done
     return 0
 }
 
-# Echo the body of a blocklist file (SAFE only / STRICT only / all),
-# stripped of comments and blank lines, one domain per line.
-#
-# Section markers recognised inside etc/blocklist-oyg.txt:
-#   - a line beginning with "# STRICT"  opens a STRICT block
-#   - a line beginning with "# SAFE"    re-opens the SAFE block (default)
-# Anything outside those markers is SAFE (default).
-#
-# The upstream file has no section markers — it is treated as all-SAFE.
-_mod_network_collect_domains() {
-    section=$1  # safe | strict | all
-    for f in \
-        "$OYG_ETC/blocklist-upstream-safe.txt" \
-        "$OYG_ETC/blocklist-oyg.txt" \
-    ; do
-        [ -r "$f" ] || continue
-        awk -v want="$section" '
-            function starts_with(s, p) { return substr(s, 1, length(p)) == p }
-            BEGIN { in_safe = 1; in_strict = 0 }
-            FNR == 1 {
-                # Each blocklist file is reset to SAFE at its first line.
-                # Files with no explicit section markers (e.g. the upstream
-                # SAFE snapshot) are therefore fully SAFE.
-                in_safe = 1; in_strict = 0
-            }
-            {
-                line = $0
-                sub(/\r$/, "", line)
-                if (line ~ /^[[:space:]]*$/) { next }
-                trimmed = line
-                sub(/^[[:space:]]+/, "", trimmed)
-
-                if (starts_with(trimmed, "#")) {
-                    # Pure comment line. Section markers look like:
-                    #   "# SAFE section ..."
-                    #   "# STRICT section ..."
-                    # Inline annotations on a domain line have a domain
-                    # token first and will not start with "#".
-                    if (starts_with(trimmed, "# STRICT")) { in_safe = 0; in_strict = 1; next }
-                    if (starts_with(trimmed, "# SAFE"))   { in_safe = 1; in_strict = 0; next }
-                    next
-                }
-                d = trimmed
-                sub(/[[:space:]].*$/, "", d)
-                if (d == "") next
-                if (want == "safe"   && in_safe)   print d
-                if (want == "strict" && in_strict) print d
-                if (want == "all"    && (in_safe || in_strict)) print d
-            }
-        ' "$f"
-    done | sort -u
-}
-
-# Return 0 if /etc/hosts is currently a bind mount per /proc/mounts.
-_mod_network_hosts_is_bind() {
-    [ -r /proc/mounts ] || return 1
-    awk '{ for (i=2;i<=NF;i++) if ($i == "/etc/hosts") { print $1; exit } }' /proc/mounts \
-        | grep -q . && return 0
-    return 1
-}
-
-# Return 0 if the top mount on /etc/hosts is our generated file. mountinfo
-# lists mounts in order, so the last line for a path is the one in effect;
-# field 4 is the source path. Anything else (webOSbrew binds its own hosts
-# file when its "block updates" option is on) is not ours to remove.
+# The last mountinfo line for a path is the mount in effect. webOSbrew binds
+# its own hosts file when its "block updates" option is on: not ours to lift.
 _mod_network_hosts_ours() {
     awk -v t="$HOSTS_TARGET" '$5 == t { r = $4 } END { exit (r ~ /own-your-glass\/hosts$/) ? 0 : 1 }' \
         /proc/self/mountinfo 2>/dev/null
 }
 
-_mod_network_default_gw() {
-    ip route show default 2>/dev/null \
-        | awk '/^default/ { for (i=1;i<=NF;i++) if ($i == "via") { print $(i+1); exit } }'
+_mod_network_resolv_saved() {
+    bak=$(state_get "$RESOLV_BACKUP_KEY")
+    target=$(state_get "$RESOLV_BACKUP_PATH_KEY")
+    [ -n "$bak" ] && [ -n "$target" ] && [ -e "$bak" ]
 }
 
-# -----------------------------------------------------------------------------
-# Layer 1 — /etc/hosts bind overlay
-# -----------------------------------------------------------------------------
+_mod_network_dns_sh() {
+    for _d_dir in "${OYG_HERE:-}" "${OYG_ROOT:-}"; do
+        [ -n "$_d_dir" ] && [ -r "$_d_dir/scripts/dns.sh" ] || continue
+        printf '%s' "$_d_dir/scripts/dns.sh"
+        return 0
+    done
+    return 1
+}
+
+# 0100007F:0035 is 127.0.0.1:53 as /proc/net/udp writes it.
+_mod_network_variant_c_on() {
+    oyg_mounted /etc/systemd/system/scripts/connman.sh || return 1
+    [ "$(oyg_dns_bind)" = "127.0.0.1" ] || return 1
+    tr '\0' ' ' <"/proc/$(oyg_pids_named connmand | head -n 1)/cmdline" 2>/dev/null \
+        | grep -qE ' (-r|--nodnsproxy) ' || return 1
+    grep -q ' 0100007F:0035 ' /proc/net/udp 2>/dev/null
+}
 
 mod_network_layer1_harden() {
     [ "${OYG_NETWORK_BLOCK:-0}" = "1" ] || return 0
-    [ "$OYG_DRY_RUN" = "1" ] || require_root
-
     if [ ! -d "$OYG_ETC" ]; then
         err "network: $OYG_ETC not present — blocklists not installed"
         return 1
     fi
-
     section=safe
-    [ "${OYG_NETWORK_STRICT:-0}" = "1" ] && {
+    if [ "${OYG_NETWORK_STRICT:-0}" = "1" ]; then
         section=all
         warn "network: STRICT section enabled — ThinQ / voice / AI / LG cloud blocked (BREAKS FEATURES)"
-    }
-
-    # $HOSTS_GEN is what /etc/hosts shows while bound, so a dry run only
-    # counts the entries it would write.
+    fi
+    # ::1 as well as 0.0.0.0: AAAA lookups went straight past an IPv4-only
+    # list (F14f).
     hosts=$(
         printf '127.0.0.1 localhost\n'
-        _mod_network_collect_domains "$section" \
-            | awk '{ printf "0.0.0.0 %s\n::1 %s\n", $1, $1 }'
+        _mod_network_domains "$section" | awk '{ printf "0.0.0.0 %s\n::1 %s\n", $1, $1 }'
     )
     v4_count=$(printf '%s\n' "$hosts" | grep -c '^0\.0\.0\.0 ')
     v6_count=$(printf '%s\n' "$hosts" | grep -c '^::1 ')
     count=$((v4_count + v6_count))
 
-    if [ "$OYG_DRY_RUN" = "1" ]; then
+    if oyg_dry; then
         ok "network: layer1 — would generate $count hosts entries at $HOSTS_GEN (v4=$v4_count v6=$v6_count)"
         printf 'DRY-RUN: mount --bind %s %s\n' "$HOSTS_GEN" "$HOSTS_TARGET"
         return 0
     fi
-
     printf '%s\n' "$hosts" >"$HOSTS_GEN" 2>/dev/null
-    cp "$HOSTS_GEN" "$HOSTS_GEN_INSPECT" 2>/dev/null || true
+    cp "$HOSTS_GEN" "$HOSTS_GEN_INSPECT" 2>/dev/null
     ok "network: layer1 — generated $count hosts entries at $HOSTS_GEN (v4=$v4_count v6=$v6_count)"
-
-    # /etc/hosts is 0644 on a stock TV; the toolkit's umask (077) would make
-    # the bound copy root-only.
+    # Under the toolkit's umask (077) the bound /etc/hosts would be root-only.
     chmod 0644 "$HOSTS_GEN" 2>/dev/null
+
     if _mod_network_hosts_ours; then
         ok "network: layer1 — /etc/hosts already bind-mounted; re-binding in place"
-        if ! umount "$HOSTS_TARGET" 2>/dev/null; then
-            warn "network: layer1 — umount existing bind failed; continuing with mount"
-        fi
-    elif _mod_network_hosts_is_bind; then
+        umount "$HOSTS_TARGET" 2>/dev/null \
+            || warn "network: layer1 — umount existing bind failed; continuing with mount"
+    elif oyg_mounted "$HOSTS_TARGET"; then
         ok "network: layer1 — /etc/hosts carries another bind (webOSbrew?); ours goes on top and restore lifts only ours"
     fi
-
-    if mount --bind "$HOSTS_GEN" "$HOSTS_TARGET" 2>/dev/null; then
-        state_put "$HOSTS_BIND_KEY" "$HOSTS_GEN"
-        ok "network: layer1 — bind-mounted $HOSTS_GEN over $HOSTS_TARGET"
-    else
+    if ! mount --bind "$HOSTS_GEN" "$HOSTS_TARGET" 2>/dev/null; then
         err "network: layer1 — mount --bind failed"
         return 1
     fi
+    state_put "$HOSTS_BIND_KEY" "$HOSTS_GEN"
+    ok "network: layer1 — bind-mounted $HOSTS_GEN over $HOSTS_TARGET"
 }
-
-mod_network_layer1_restore() {
-    [ "$OYG_DRY_RUN" = "1" ] || require_root
-    l1_rc=0
-    if _mod_network_hosts_ours; then
-        if [ "$OYG_DRY_RUN" = "1" ]; then
-            printf 'DRY-RUN: umount %s\n' "$HOSTS_TARGET"
-        else
-            # Only our binds (an older version could stack copies); a
-            # webOSbrew bind underneath stays.
-            n=0
-            while [ "$n" -lt 5 ] && _mod_network_hosts_ours; do
-                umount "$HOSTS_TARGET" 2>/dev/null || break
-                n=$((n + 1))
-            done
-            if _mod_network_hosts_ours; then
-                warn "network: layer1 — umount failed"
-                l1_rc=1
-            else
-                ok "network: layer1 — umounted $HOSTS_TARGET"
-            fi
-        fi
-    else
-        ok "network: layer1 — /etc/hosts was not bind-mounted by own-your-glass"
-    fi
-    if [ -f "$HOSTS_GEN" ] && [ "$OYG_DRY_RUN" = "1" ]; then
-        printf 'DRY-RUN: rm %s\n' "$HOSTS_GEN"
-    elif [ -f "$HOSTS_GEN" ]; then
-        rm -f "$HOSTS_GEN" 2>/dev/null \
-            && ok "network: layer1 — removed generated $HOSTS_GEN" \
-            || warn "network: layer1 — could not remove $HOSTS_GEN"
-    fi
-    state_drop "$HOSTS_BIND_KEY"
-    return $l1_rc
-}
-
-# -----------------------------------------------------------------------------
-# Layer 2 — blackhole hardcoded public resolvers (+ optional resolv.conf override)
-# -----------------------------------------------------------------------------
 
 mod_network_layer2_harden() {
     [ "${OYG_NETWORK_BLOCK:-0}" = "1" ] || return 0
-    [ "$OYG_DRY_RUN" = "1" ] || require_root
     have ip || { err "network: ip command missing"; return 1; }
-
     warn "network: layer2 — blackholing hardcoded public resolvers (stops TV-bypassed DNS)."
     warn "network: layer2 — DoH/443 and DoT/853 CANNOT be blocked (no netfilter on this device)."
-
     targets=$PUBLIC_RESOLVERS
     [ "${OYG_NETWORK_STRICT:-0}" = "1" ] && targets="$targets $LG_HARDCODED_IPS"
-    # Kept across runs (a STRICT run then a plain one must still remove the
-    # STRICT routes); a blackhole that was there before we ever ran is not
-    # recorded, so restore leaves it.
     ours=" $(state_get "$RESOLV_ROUTES_KEY") "
     added=""
     for r in $targets; do
-        # NOTE: use `ip route show`, NOT `ip route get`. On this kernel
-        # (5.4.268 papikonda, BusyBox ip) `ip route get <ip>` returns
-        # "RTNETLINK answers: Invalid argument" for blackhole routes, so a
-        # `route get` check always reports "missing" (verified on device).
-        if ip route show "$r" 2>/dev/null | grep -q blackhole; then
-            case "$ours" in
-                *" $r "*) ok "network: layer2 — $r already blackholed" ;;
-                *) ok "network: layer2 — $r already blackholed (not by own-your-glass; restore leaves it)" ;;
-            esac
+        if ! _mod_network_blackholed "$r"; then
+            _mod_network_blackhole layer2 "$r" && added="$added $r"
             continue
         fi
-        if [ "$OYG_DRY_RUN" = "1" ]; then
-            printf 'DRY-RUN: ip route add blackhole %s\n' "$r"
-            added="$added $r"
-            continue
-        fi
-        if ip route add blackhole "$r" 2>/dev/null; then
-            ok "network: layer2 — blackhole $r"
-            added="$added $r"
-        else
-            warn "network: layer2 — failed to add blackhole for $r"
-        fi
+        case "$ours" in
+            *" $r "*) ok "network: layer2 — $r already blackholed" ;;
+            *) ok "network: layer2 — $r already blackholed (not by own-your-glass; restore leaves it)" ;;
+        esac
     done
-    [ "$OYG_DRY_RUN" = "1" ] || state_put "$RESOLV_ROUTES_KEY" "$(printf '%s\n' $ours $added | sort -u | tr '\n' ' ' | sed 's/^ *//; s/ *$//')"
+    _mod_network_remember "$RESOLV_ROUTES_KEY" $added
+    _mod_network_resolv_override
+}
 
-    # Layer 4 owns resolv.conf when it is on: at boot the file is already the
-    # sink-only (fail-closed) bind-mount, and writing the gateway into it
-    # would route lookups past the sink until layer 4 rewrites it.
-    if [ "${OYG_DNS_OVERRIDE:-0}" = "1" ] && [ "${OYG_DNS_RESOLVER:-0}" = "1" ]; then
+_mod_network_resolv_override() {
+    [ "${OYG_DNS_OVERRIDE:-0}" = "1" ] || return 0
+    # With layer 4 on, resolv.conf is its fail-closed sink file at boot: the
+    # gateway written there would send lookups past the sink.
+    if [ "${OYG_DNS_RESOLVER:-0}" = "1" ]; then
         ok "network: layer2 — resolv.conf override skipped (layer 4 manages resolv.conf)"
-    elif [ "${OYG_DNS_OVERRIDE:-0}" = "1" ]; then
-        warn "network: layer2 — OYG_DNS_OVERRIDE=1 will rewrite $RESOLV_TARGET"
-        target=$RESOLV_TARGET
-        if [ ! -e "$target" ]; then
-            warn "network: layer2 — $target not present; cannot override"
-            return 0
-        fi
-        # A bind-mount here is layer 4's sink file: backing it up would make
-        # restore write the sink address into ConnMan's own file.
-        if awk -v a="$target" -v b="$(readlink -f "$target" 2>/dev/null)" '$5 == a || $5 == b { f = 1 } END { exit !f }' /proc/self/mountinfo 2>/dev/null; then
-            warn "network: layer2 — $target is bind-mounted (the DNS sink); override skipped"
-            return 0
-        fi
-        if [ "$OYG_DRY_RUN" = "1" ]; then
-            printf 'DRY-RUN: backup %s and write nameserver entry\n' "$target"
-            return 0
-        fi
-        bak="$OYG_BACKUP/resolv.conf.orig"
-        if [ ! -e "$bak" ]; then
-            if ! cp "$target" "$bak" 2>/dev/null; then
-                warn "network: layer2 — cannot back up $target"
-                return 0
-            fi
-            state_put "$RESOLV_BACKUP_KEY" "$bak"
-            state_put "$RESOLV_BACKUP_PATH_KEY" "$target"
-        fi
-        gw=$(_mod_network_default_gw)
-        if [ -z "$gw" ]; then
-            gw="127.0.0.1"
-            warn "network: layer2 — no default gateway found; defaulting nameserver to $gw"
-        else
-            ok "network: layer2 — using default gateway $gw as nameserver"
-        fi
-        if {
-            printf '# own-your-glass DNS override — restored by `oyg restore`\n'
-            printf 'nameserver %s\n' "$gw"
-        } >"$target" 2>/dev/null; then
-            ok "network: layer2 — wrote $target (nameserver $gw)"
-        else
-            warn "network: layer2 — failed to write $target"
-        fi
+        return 0
+    fi
+    warn "network: layer2 — OYG_DNS_OVERRIDE=1 will rewrite $RESOLV_TARGET"
+    if [ ! -e "$RESOLV_TARGET" ]; then
+        warn "network: layer2 — $RESOLV_TARGET not present; cannot override"
+        return 0
+    fi
+    # A bind mount here is layer 4's sink file: backed up, restore would write
+    # the sink address into ConnMan's own file.
+    if oyg_mounted "$RESOLV_TARGET" || oyg_mounted "$(oyg_canon "$RESOLV_TARGET")"; then
+        warn "network: layer2 — $RESOLV_TARGET is bind-mounted (the DNS sink); override skipped"
+        return 0
+    fi
+    if oyg_dry; then
+        printf 'DRY-RUN: backup %s and write nameserver entry\n' "$RESOLV_TARGET"
+        return 0
+    fi
+    bak="$OYG_BACKUP/resolv.conf.orig"
+    if [ ! -e "$bak" ]; then
+        cp "$RESOLV_TARGET" "$bak" 2>/dev/null \
+            || { warn "network: layer2 — cannot back up $RESOLV_TARGET"; return 0; }
+        state_put "$RESOLV_BACKUP_KEY" "$bak"
+        state_put "$RESOLV_BACKUP_PATH_KEY" "$RESOLV_TARGET"
+    fi
+    gw=$(oyg_default_route via)
+    if [ -z "$gw" ]; then
+        gw="127.0.0.1"
+        warn "network: layer2 — no default gateway found; defaulting nameserver to $gw"
+    else
+        ok "network: layer2 — using default gateway $gw as nameserver"
+    fi
+    if printf '# own-your-glass DNS override — restored by `oyg restore`\nnameserver %s\n' "$gw" \
+        >"$RESOLV_TARGET" 2>/dev/null; then
+        ok "network: layer2 — wrote $RESOLV_TARGET (nameserver $gw)"
+    else
+        warn "network: layer2 — failed to write $RESOLV_TARGET"
     fi
 }
-
-mod_network_layer2_restore() {
-    [ "$OYG_DRY_RUN" = "1" ] || require_root
-    have ip || { err "network: ip missing"; return 1; }
-    l2_rc=0
-    routes=$(state_get "$RESOLV_ROUTES_KEY")
-    for r in $routes; do
-        # NOTE: use `ip route show`, NOT `ip route get`. On this kernel
-        # (5.4.268 papikonda, BusyBox ip) `ip route get <ip>` returns
-        # "RTNETLINK answers: Invalid argument" for blackhole routes, so a
-        # `route get` check always reports "missing" (verified on device).
-        if ip route show "$r" 2>/dev/null | grep -q blackhole; then
-            if [ "$OYG_DRY_RUN" = "1" ]; then
-                printf 'DRY-RUN: ip route del blackhole %s\n' "$r"
-            else
-                if ip route del blackhole "$r" 2>/dev/null; then
-                    ok "network: layer2 — removed blackhole $r"
-                else
-                    warn "network: layer2 — failed to del blackhole $r"
-                    l2_rc=1
-                fi
-            fi
-        else
-            ok "network: layer2 — $r already not blackholed"
-        fi
-    done
-    state_drop "$RESOLV_ROUTES_KEY"
-
-    bak=$(state_get "$RESOLV_BACKUP_KEY")
-    target=$(state_get "$RESOLV_BACKUP_PATH_KEY")
-    if [ -n "$bak" ] && [ -n "$target" ] && [ -e "$bak" ]; then
-        if [ "$OYG_DRY_RUN" = "1" ]; then
-            printf 'DRY-RUN: cp %s %s\n' "$bak" "$target"
-        else
-            if cp "$bak" "$target" 2>/dev/null; then
-                ok "network: layer2 — restored $target from $bak"
-                rm -f "$bak" 2>/dev/null || true
-                state_drop "$RESOLV_BACKUP_KEY"
-                state_drop "$RESOLV_BACKUP_PATH_KEY"
-            else
-                warn "network: layer2 — restore of $target failed (backup kept at $bak)"
-                l2_rc=1
-            fi
-        fi
-    fi
-    return $l2_rc
-}
-
-# -----------------------------------------------------------------------------
-# Layer 3 — per-domain IP blackhole (fallback)
-# -----------------------------------------------------------------------------
 
 mod_network_layer3_harden() {
     [ "${OYG_NETWORK_BLOCK:-0}" = "1" ] || return 0
-    [ "${OYG_NETWORK_IPBLOCK:-0}" = "1" ] || {
+    if [ "${OYG_NETWORK_IPBLOCK:-0}" != "1" ]; then
         ok "network: layer3 — skipped (set OYG_NETWORK_IPBLOCK=1 to enable)"
         return 0
-    }
-    [ "$OYG_DRY_RUN" = "1" ] || require_root
+    fi
     have ip || { err "network: ip command missing"; return 1; }
-
-    # With the sink on, every blocked name already fails, and the IPs behind
-    # these names are CDN front-ends other apps share (Google, Akamai), so
-    # blackholing them would cut YouTube or Prime Video, not LG.
+    # With the sink on, every blocked name fails already, and the IPs behind
+    # them are CDN front-ends other apps share: blackholing them would cut
+    # YouTube or Prime Video, not LG.
     if [ "${OYG_DNS_RESOLVER:-0}" = "1" ]; then
         mod_network_layer3_restore
         ok "network: layer3 — not needed while layer 4 (the DNS sink) is on"
         return 0
     fi
-
-    section=all
-    [ "${OYG_NETWORK_STRICT:-0}" = "1" ] || section=safe
-
+    section=safe
+    [ "${OYG_NETWORK_STRICT:-0}" = "1" ] && section=all
     warn "network: layer3 — blackhole-routing per resolved IP. CDN IPs ROTATE; refresh often."
     warn "network: layer3 — this is a FALLBACK for daemons that bypass libc and DNS."
-
     added=""
-    _mod_network_collect_domains "$section" >"$OYG_ROOT/.layer3.list" 2>/dev/null
     while IFS= read -r domain; do
-        [ -z "$domain" ] && continue
-        ip=$(_mod_network_resolve "$domain")
-        if [ -z "$ip" ]; then
+        [ -n "$domain" ] || continue
+        addr=$(_mod_network_resolve "$domain")
+        if [ -z "$addr" ]; then
             warn "network: layer3 — $domain did not resolve; skipping"
-            continue
+        elif _mod_network_blackholed "$addr"; then
+            ok "network: layer3 — $addr ($domain) already blackholed"
+            added="$added $addr"
+        elif _mod_network_blackhole layer3 "$addr" "$domain"; then
+            added="$added $addr"
         fi
-        for one in $ip; do
-            if ip route show "$one" 2>/dev/null | grep -q blackhole; then
-                ok "network: layer3 — $one ($domain) already blackholed"
-                added="$added $one"
-                continue
-            fi
-            if [ "$OYG_DRY_RUN" = "1" ]; then
-                printf 'DRY-RUN: ip route add blackhole %s\n' "$one"
-                added="$added $one"
-                continue
-            fi
-            if ip route add blackhole "$one" 2>/dev/null; then
-                ok "network: layer3 — blackhole $one ($domain)"
-                added="$added $one"
-            else
-                warn "network: layer3 — failed to add blackhole for $one ($domain)"
-            fi
-        done
-    done <"$OYG_ROOT/.layer3.list"
-    rm -f "$OYG_ROOT/.layer3.list" 2>/dev/null || true
-    _mod_network_layer3_strays
-
-    # Keep routes an earlier run recorded, so restore can still find them.
-    state_put "$ROUTES_KEY" "$(printf '%s\n' $(state_get "$ROUTES_KEY") $added | awk 'NF && !s[$0]++' | tr '\n' ' ')"
+    done <<EOF
+$(_mod_network_domains "$section")
+EOF
+    _mod_network_strays
+    _mod_network_remember "$ROUTES_KEY" $added
 }
 
-mod_network_layer3_restore() {
-    [ "$OYG_DRY_RUN" = "1" ] || require_root
-    have ip || { err "network: ip missing"; return 1; }
-    l3_rc=0
-    routes=$(state_get "$ROUTES_KEY")
-    for r in $routes; do
-        # NOTE: use `ip route show`, NOT `ip route get`. On this kernel
-        # (5.4.268 papikonda, BusyBox ip) `ip route get <ip>` returns
-        # "RTNETLINK answers: Invalid argument" for blackhole routes, so a
-        # `route get` check always reports "missing" (verified on device).
-        if ip route show "$r" 2>/dev/null | grep -q blackhole; then
-            if [ "$OYG_DRY_RUN" = "1" ]; then
-                printf 'DRY-RUN: ip route del blackhole %s\n' "$r"
-            else
-                if ip route del blackhole "$r" 2>/dev/null; then
-                    ok "network: layer3 — removed blackhole $r"
-                else
-                    warn "network: layer3 — failed to del blackhole $r"
-                    l3_rc=1
-                fi
-            fi
-        else
-            ok "network: layer3 — $r already not blackholed"
-        fi
-    done
-    state_drop "$ROUTES_KEY"
-    _mod_network_layer3_strays
-    return $l3_rc
-}
-
-# -----------------------------------------------------------------------------
-# Layer 4 — DNS sinkhole resolver bind-mounted over /etc/resolv.conf, NOT
-# via ConnMan. The ConnMan route (editing connman settings + nudging) took this
-# TV off the network for ~30 minutes (see the post-mortem in scripts/dns.sh);
-# this toolkit NEVER signals, reloads or restarts connmand. The bind address
-# comes from $OYG_ROOT/dns.bind; resolver starts + verifies BEFORE the
-# override; auto-revert timer (180 s) guards unconfirmed applies. Source of
-# truth: $OYG_ROOT/hosts (mtime-watched). F14g, F44. Docs: docs/FINDINGS.md.
-# -----------------------------------------------------------------------------
-
-DNS_BIND=$(cat "$OYG_ROOT/dns.bind" 2>/dev/null || echo 127.0.0.2)
-DNS_PORT=53
-
-# Resolve the path of scripts/dns.sh. Both `oyg` and `install.sh` set
-# OYG_HERE to the directory containing the loader script. When neither
-# is set (e.g. when network.sh is sourced from a one-off test under
-# `bash -c`), we fall back to OYG_ROOT, which is the install target.
-_dns_bin() {
-    if [ -n "${OYG_HERE:-}" ] && [ -r "$OYG_HERE/scripts/dns.sh" ]; then
-        printf '%s' "$OYG_HERE/scripts/dns.sh"
-        return 0
-    fi
-    if [ -n "${OYG_ROOT:-}" ] && [ -r "$OYG_ROOT/scripts/dns.sh" ]; then
-        printf '%s' "$OYG_ROOT/scripts/dns.sh"
-        return 0
-    fi
-    return 1
-}
-
+# Through a resolv.conf bind mount, never through ConnMan: signalling or
+# reloading connmand took this TV offline for ~30 min (scripts/dns.sh post-mortem).
 mod_network_layer4_harden() {
-    [ "${OYG_DNS_RESOLVER:-0}" = "1" ] || {
+    if [ "${OYG_DNS_RESOLVER:-0}" != "1" ]; then
         ok "network: layer4 — skipped (set OYG_DNS_RESOLVER=1 to install the on-device sinkhole resolver)"
         return 0
-    }
-    [ "$OYG_DRY_RUN" = "1" ] || require_root
-    if ! have node; then
-        warn "network: layer4 — node missing; cannot run the sinkhole"
-        return 0
     fi
-
-    bin=$(_dns_bin) || {
-        warn "network: layer4 — scripts/dns.sh not found anywhere"
-        return 0
-    }
+    have node || { warn "network: layer4 — node missing; cannot run the sinkhole"; return 0; }
+    bin=$(_mod_network_dns_sh) || { warn "network: layer4 — scripts/dns.sh not found anywhere"; return 0; }
     warn "network: layer4 — installing sinkhole resolver on $DNS_BIND:$DNS_PORT and bind-mounting /etc/resolv.conf over it (no connmand interaction; auto-revert timer on apply)."
-    if [ "$OYG_DRY_RUN" = "1" ]; then
+    if oyg_dry; then
         printf 'DRY-RUN: sh %s start\n' "$bin"
         return 0
     fi
@@ -531,25 +327,15 @@ mod_network_layer4_harden() {
     _mod_network_variant_c_harden "$bin"
 }
 
-# Variant C is on: the patched ConnMan launcher is mounted, connmand runs
-# with -r (no DNS proxy), and the sink holds 127.0.0.1:53.
-_mod_network_variant_c_on() {
-    awk '$5 == "/etc/systemd/system/scripts/connman.sh" { f = 1 } END { exit !f }' /proc/self/mountinfo 2>/dev/null || return 1
-    [ "$(cat "$OYG_ROOT/dns.bind" 2>/dev/null)" = "127.0.0.1" ] || return 1
-    tr '\0' ' ' <"/proc/$(pidof connmand 2>/dev/null | awk '{ print $1 }')/cmdline" 2>/dev/null | grep -qE ' (-r|--nodnsproxy) ' || return 1
-    grep -q ' 0100007F:0035 ' /proc/net/udp 2>/dev/null
-}
-
-# OYG_DNS_VARIANT_C=1: switch ConnMan's own DNS proxy off and put the sink on
-# 127.0.0.1:53, so LG's services that ask ConnMan directly (F44) go through
-# the blocklist too. scripts/go-c.sh does it, with its rollback timer.
+# Variant C: connmand without its DNS proxy (-r) and the sink on 127.0.0.1:53,
+# so LG services that ask ConnMan directly are filtered too (F44).
 _mod_network_variant_c_harden() {
     [ "${OYG_DNS_VARIANT_C:-0}" = "1" ] || return 0
     if [ "$(oyg_init)" != systemd ]; then
         ok "network: Variant C skipped — it needs systemd (webOS 10); the DNS sink works without it"
         return 0
     fi
-    if [ "$OYG_DRY_RUN" = "1" ]; then
+    if oyg_dry; then
         printf 'DRY-RUN: sh %s/go-c.sh (Variant C)\n' "$(dirname "$1")"
         return 0
     fi
@@ -566,37 +352,14 @@ _mod_network_variant_c_harden() {
     fi
 }
 
-mod_network_layer4_restore() {
-    # No state check: the auto-revert or the watchdog can drop dns.applied
-    # while the sink, the watchdog or Variant C still run. dns.sh stop is
-    # idempotent.
-    [ "$OYG_DRY_RUN" = "1" ] || require_root
-    bin=$(_dns_bin) || return 0
-    if [ "$OYG_DRY_RUN" = "1" ]; then
-        printf 'DRY-RUN: sh %s stop\n' "$bin"
-        return 0
-    fi
-    if sh "$bin" stop; then
-        ok "network: layer4 — dns.sh stop succeeded"
-    else
-        warn "network: layer4 — dns.sh stop failed"
-        return 1
-    fi
-}
-
-# -----------------------------------------------------------------------------
-# top-level entry points
-# -----------------------------------------------------------------------------
-
 mod_network_harden() {
-    [ "${OYG_NETWORK_BLOCK:-0}" = "1" ] || {
+    if [ "${OYG_NETWORK_BLOCK:-0}" != "1" ]; then
         warn "network: OYG_NETWORK_BLOCK!=1 — refusing to apply network mitigation by default"
         warn "network: set OYG_NETWORK_BLOCK=1 oyg harden --only network to enable"
         return 0
-    }
-
-    [ "$OYG_DRY_RUN" = "1" ] || require_root
-    [ "$OYG_DRY_RUN" = "1" ] || ensure_dirs
+    fi
+    require_root
+    ensure_dirs
 
     warn "network: OYG_NETWORK_BLOCK=1 (enabling all three layers)."
     [ "${OYG_NETWORK_STRICT:-0}" = "1" ] \
@@ -612,165 +375,209 @@ mod_network_harden() {
         && warn "network: OYG_DNS_RESOLVER=1 — layer 4 (sinkhole resolver + /etc/resolv.conf override) ENABLED." \
         || ok "network: layer 4 disabled (set OYG_DNS_RESOLVER=1 to install the sinkhole resolver + resolv.conf override)"
 
-    # Layer 4 before layer 3: the sink should be up as early as possible, and
-    # layer 3's lookups go nowhere while resolv.conf is fail-closed at boot.
+    # Layer 4 before layer 3: the sink should be up early, and layer 3's
+    # lookups go nowhere while resolv.conf is fail-closed at boot.
     mod_network_layer1_harden || warn "network: layer1 failed"
     mod_network_layer2_harden || warn "network: layer2 failed"
     mod_network_layer4_harden || warn "network: layer4 failed"
     mod_network_layer3_harden || warn "network: layer3 failed"
 
-    state_put "network.applied" "1"
-    state_put "network.strict"  "${OYG_NETWORK_STRICT:-0}"
-    state_put "network.ipblock" "${OYG_NETWORK_IPBLOCK:-0}"
-    state_put "network.dns_override" "${OYG_DNS_OVERRIDE:-0}"
-    state_put "network.dns_resolver" "${OYG_DNS_RESOLVER:-0}"
-    state_put "network.variant_c" "${OYG_DNS_VARIANT_C:-0}"
+    state_put network.applied 1
+    state_put network.strict "${OYG_NETWORK_STRICT:-0}"
+    state_put network.ipblock "${OYG_NETWORK_IPBLOCK:-0}"
+    state_put network.dns_override "${OYG_DNS_OVERRIDE:-0}"
+    state_put network.dns_resolver "${OYG_DNS_RESOLVER:-0}"
+    state_put network.variant_c "${OYG_DNS_VARIANT_C:-0}"
+}
+
+mod_network_layer1_restore() {
+    l1_rc=0
+    if ! _mod_network_hosts_ours; then
+        ok "network: layer1 — /etc/hosts was not bind-mounted by own-your-glass"
+    elif oyg_dry; then
+        printf 'DRY-RUN: umount %s\n' "$HOSTS_TARGET"
+    else
+        # Older versions could stack copies; a webOSbrew bind underneath stays.
+        n=0
+        while [ "$n" -lt 5 ] && _mod_network_hosts_ours; do
+            umount "$HOSTS_TARGET" 2>/dev/null || break
+            n=$((n + 1))
+        done
+        if _mod_network_hosts_ours; then
+            warn "network: layer1 — umount failed"
+            l1_rc=1
+        else
+            ok "network: layer1 — umounted $HOSTS_TARGET"
+        fi
+    fi
+    if [ -f "$HOSTS_GEN" ]; then
+        if oyg_dry; then
+            printf 'DRY-RUN: rm %s\n' "$HOSTS_GEN"
+        elif rm -f "$HOSTS_GEN" 2>/dev/null; then
+            ok "network: layer1 — removed generated $HOSTS_GEN"
+        else
+            warn "network: layer1 — could not remove $HOSTS_GEN"
+        fi
+    fi
+    state_drop "$HOSTS_BIND_KEY"
+    return $l1_rc
+}
+
+mod_network_layer2_restore() {
+    have ip || { err "network: ip missing"; return 1; }
+    l2_rc=0
+    _mod_network_unblackhole layer2 "$RESOLV_ROUTES_KEY" || l2_rc=1
+    _mod_network_resolv_saved || return $l2_rc
+    if oyg_dry; then
+        printf 'DRY-RUN: cp %s %s\n' "$bak" "$target"
+    elif cp "$bak" "$target" 2>/dev/null; then
+        ok "network: layer2 — restored $target from $bak"
+        rm -f "$bak" 2>/dev/null
+        state_drop "$RESOLV_BACKUP_KEY"
+        state_drop "$RESOLV_BACKUP_PATH_KEY"
+    else
+        warn "network: layer2 — restore of $target failed (backup kept at $bak)"
+        l2_rc=1
+    fi
+    return $l2_rc
+}
+
+mod_network_layer3_restore() {
+    have ip || { err "network: ip missing"; return 1; }
+    l3_rc=0
+    _mod_network_unblackhole layer3 "$ROUTES_KEY" || l3_rc=1
+    _mod_network_strays
+    return $l3_rc
+}
+
+# No state check: the auto-revert or the watchdog can drop dns.applied while
+# the sink or Variant C still run.
+mod_network_layer4_restore() {
+    bin=$(_mod_network_dns_sh) || return 0
+    if oyg_dry; then
+        printf 'DRY-RUN: sh %s stop\n' "$bin"
+        return 0
+    fi
+    if sh "$bin" stop; then
+        ok "network: layer4 — dns.sh stop succeeded"
+    else
+        warn "network: layer4 — dns.sh stop failed"
+        return 1
+    fi
 }
 
 mod_network_restore() {
-    [ "$OYG_DRY_RUN" = "1" ] || require_root
+    require_root
     have ip || warn "network: ip missing — layer 2 + 3 routes cannot be removed (will leak until reboot)"
     net_rc=0
     mod_network_layer4_restore || net_rc=1
     mod_network_layer3_restore || net_rc=1
     mod_network_layer2_restore || net_rc=1
     mod_network_layer1_restore || net_rc=1
-    state_drop "network.applied"
-    state_drop "network.strict"
-    state_drop "network.ipblock"
-    state_drop "network.dns_override"
-    state_drop "network.dns_resolver"
-    state_drop "network.variant_c"
+    for _n_key in applied strict ipblock dns_override dns_resolver variant_c; do
+        state_drop "network.$_n_key"
+    done
     return $net_rc
 }
 
-mod_network_status() {
-    # Reality check, NOT a state-key check. The previous implementation
-    # trusted `network.applied`, which a later skip from another module
-    # (or this module's own opt-in skip path) could overwrite to "0"
-    # even when /etc/hosts really was bind-mounted and blackhole routes
-    # were really in the kernel. That made `oyg status` lie. We now
-    # verify the actual device state and report accordingly:
-    #   OK    — at least one layer is provably live on this box
-    #   PARTIAL — some layer live, others not (or partial count)
-    #   FAIL  — nothing live (e.g. bind lost + no blackhole routes)
-    #   N/A   — `ip` command missing, so we cannot verify anything
-
-    if ! have ip; then
-        print_status N/A "network: ip command missing — cannot verify layer 2/3 blackhole routes"
-        if _mod_network_hosts_is_bind; then
-            gen=$(state_get "$HOSTS_BIND_KEY")
-            print_status OK "network: layer1 — /etc/hosts bind-mounted from $gen (layer 2/3 not verified, ip missing)"
-        else
-            print_status FAIL "network: no verification possible (ip missing, /etc/hosts not bind-mounted)"
-        fi
-        return
-    fi
-
-    # Layer 1: real check — is /etc/hosts a mount point right now?
-    layer1_ok=0
-    if _mod_network_hosts_is_bind; then
-        gen=$(state_get "$HOSTS_BIND_KEY")
-        print_status OK "network: layer1 — /etc/hosts bind-mounted from $gen"
-        layer1_ok=1
+mod_network_layer1_status() {
+    if oyg_mounted "$HOSTS_TARGET"; then
+        print_status OK "network: layer1 — /etc/hosts bind-mounted from $(state_get "$HOSTS_BIND_KEY")"
     else
         print_status FAIL "network: layer1 — /etc/hosts NOT bind-mounted"
     fi
+}
 
-    # Layer 2: real check — count active blackhole routes via the kernel
-    # routing table directly. This catches the situation where another
-    # module's run clobbered `network.resolv_routes` to empty but the
-    # routes are still in the kernel.
-    bh_count=$(ip route show 2>/dev/null | grep -c '^blackhole' || true)
-    bh_count=$(printf '%d' "$bh_count" 2>/dev/null || echo 0)
+mod_network_layer2_status() {
+    bh_count=$(ip route show 2>/dev/null | grep -c '^blackhole')
     pub_count=$(printf '%s\n' "$PUBLIC_RESOLVERS" | wc -l | tr -d ' ')
     if [ "$bh_count" = "0" ]; then
         print_status FAIL "network: layer2 — no blackhole routes in kernel routing table"
     elif [ "$bh_count" -lt "$pub_count" ] 2>/dev/null; then
-        # Less than the public-resolver floor — partial. (Layer 3 may
-        # legitimately push the count higher; this check uses a lower
-        # bound, not an upper bound.)
         print_status PARTIAL "network: layer2 — $bh_count blackhole route(s) active (expect at least $pub_count public-resolver blackholes)"
     else
         print_status OK "network: layer2 — $bh_count blackhole route(s) active in kernel"
     fi
+}
 
-    # Layer 3: only meaningful if state shows it was opted in.
-    # We still verify reality if the state says it was applied.
+mod_network_layer3_status() {
     routes=$(state_get "$ROUTES_KEY")
-    if [ -z "$routes" ] && [ "$(state_get network.dns_resolver)" = "1" ]; then
-        print_status N/A "network: layer3 — not needed while layer 4 (the DNS sink) is on"
-    elif [ -z "$routes" ]; then
-        if [ "$(state_get "network.ipblock")" = "1" ]; then
+    if [ -z "$routes" ]; then
+        if [ "$(state_get network.dns_resolver)" = "1" ]; then
+            print_status N/A "network: layer3 — not needed while layer 4 (the DNS sink) is on"
+        elif [ "$(state_get network.ipblock)" = "1" ]; then
             print_status PARTIAL "network: layer3 — opted in but no per-domain routes recorded"
         else
             print_status N/A "network: layer3 — not enabled (set OYG_NETWORK_IPBLOCK=1)"
         fi
+        return 0
+    fi
+    up=0
+    down=0
+    for r in $routes; do
+        if _mod_network_blackholed "$r"; then up=$((up + 1)); else down=$((down + 1)); fi
+    done
+    if [ "$down" = "0" ]; then
+        print_status OK "network: layer3 — $up/$((up + down)) per-domain blackhole routes active"
     else
-        ok_count=0; bad=0
-        for r in $routes; do
-            if ip route show "$r" 2>/dev/null | grep -q blackhole; then
-                ok_count=$((ok_count + 1))
-            else
-                bad=$((bad + 1))
-            fi
-        done
-        total=$(printf '%s' "$routes" | wc -w | tr -d ' ')
-        if [ "$bad" = "0" ]; then
-            print_status OK "network: layer3 — $ok_count/$total per-domain blackhole routes active"
-        else
-            print_status PARTIAL "network: layer3 — $ok_count/$total per-domain blackhole routes active ($bad missing)"
-        fi
+        print_status PARTIAL "network: layer3 — $up/$((up + down)) per-domain blackhole routes active ($down missing)"
     fi
+}
 
-    # Optional resolv.conf override. State-key check is fine here —
-    # there is no on-device reality check for "is this resolv.conf the
-    # one we wrote?" beyond reading the file. We byte-compare the
-    # current resolv.conf against the pre-override backup: if they
-    # match, the override has been reverted (e.g. by an update) and
-    # we report N/A; if they differ, the override is active.
-    bak=$(state_get "$RESOLV_BACKUP_KEY")
-    target=$(state_get "$RESOLV_BACKUP_PATH_KEY")
-    if [ -n "$bak" ] && [ -n "$target" ] && [ -e "$bak" ]; then
-        if [ -e "$target" ]; then
-            if cmp -s "$bak" "$target" 2>/dev/null; then
-                print_status N/A "network: layer2 — resolv.conf override REVERTED (matches pre-override backup)"
-            else
-                print_status OK "network: layer2 — resolv.conf override active (differs from $bak)"
-            fi
-        else
-            print_status FAIL "network: layer2 — resolv.conf override target $target missing"
-        fi
+_mod_network_resolv_status() {
+    _mod_network_resolv_saved || return 0
+    if [ ! -e "$target" ]; then
+        print_status FAIL "network: layer2 — resolv.conf override target $target missing"
+    elif cmp -s "$bak" "$target" 2>/dev/null; then
+        print_status N/A "network: layer2 — resolv.conf override REVERTED (matches pre-override backup)"
+    else
+        print_status OK "network: layer2 — resolv.conf override active (differs from $bak)"
     fi
+}
 
-    # Layer 4 — DNS sinkhole resolver on $DNS_BIND:53 with a resolv.conf
-    # override. Reality checks only (never a state-key check, see the
-    # F14g finding): is the resolver actually answering on $DNS_BIND,
-    # and does the live /etc/resolv.conf list it as the first nameserver?
+mod_network_layer4_status() {
     if [ "$(state_get dns.applied)" != "1" ]; then
         if [ "$(state_get network.dns_resolver)" = "1" ]; then
             print_status PARTIAL "network: layer4 — opted in but dns.applied!=1 (resolv.conf override missing)"
         else
             print_status N/A "network: layer4 — not enabled (set OYG_DNS_RESOLVER=1)"
         fi
-    else
-        dns_bin=$(_dns_bin) || dns_bin=
-        if oyg_sink_probe "${dns_bin%/*}/dnssink.js" "$DNS_BIND" "$DNS_PORT"; then
-            print_status OK "network: layer4 — resolver answering on $DNS_BIND:$DNS_PORT"
-        else
-            print_status FAIL "network: layer4 — resolver NOT answering on $DNS_BIND:$DNS_PORT"
-        fi
-        first_ns=$(awk '$1 == "nameserver" { print $2; exit }' /etc/resolv.conf 2>/dev/null)
-        if [ "$first_ns" = "$DNS_BIND" ]; then
-            print_status OK "network: layer4 — /etc/resolv.conf carries nameserver $DNS_BIND first"
-        else
-            print_status FAIL "network: layer4 — /etc/resolv.conf first nameserver is ${first_ns:-<none>}, not $DNS_BIND"
-        fi
-        if grep -q ' /var/lib/misc/resolv.conf ' /proc/self/mountinfo 2>/dev/null \
-            || grep -q ' /etc/resolv.conf ' /proc/self/mountinfo 2>/dev/null; then
-            print_status OK "network: layer4 — resolv.conf override bind-mounted"
-        else
-            print_status PARTIAL "network: layer4 — resolv.conf content set but not bind-mounted (watchdog re-asserts)"
-        fi
+        return 0
     fi
+    dns_bin=$(_mod_network_dns_sh) || dns_bin=
+    if oyg_sink_probe "${dns_bin%/*}/dnssink.js" "$DNS_BIND" "$DNS_PORT"; then
+        print_status OK "network: layer4 — resolver answering on $DNS_BIND:$DNS_PORT"
+    else
+        print_status FAIL "network: layer4 — resolver NOT answering on $DNS_BIND:$DNS_PORT"
+    fi
+    first_ns=$(awk '$1 == "nameserver" { print $2; exit }' /etc/resolv.conf 2>/dev/null)
+    if [ "$first_ns" = "$DNS_BIND" ]; then
+        print_status OK "network: layer4 — /etc/resolv.conf carries nameserver $DNS_BIND first"
+    else
+        print_status FAIL "network: layer4 — /etc/resolv.conf first nameserver is ${first_ns:-<none>}, not $DNS_BIND"
+    fi
+    if oyg_mounted /var/lib/misc/resolv.conf || oyg_mounted /etc/resolv.conf; then
+        print_status OK "network: layer4 — resolv.conf override bind-mounted"
+    else
+        print_status PARTIAL "network: layer4 — resolv.conf content set but not bind-mounted (watchdog re-asserts)"
+    fi
+}
+
+# The binds and routes are checked live: another run can rewrite the state
+# keys while they are still in place.
+mod_network_status() {
+    if ! have ip; then
+        print_status N/A "network: ip command missing — cannot verify layer 2/3 blackhole routes"
+        if oyg_mounted "$HOSTS_TARGET"; then
+            print_status OK "network: layer1 — /etc/hosts bind-mounted from $(state_get "$HOSTS_BIND_KEY") (layer 2/3 not verified, ip missing)"
+        else
+            print_status FAIL "network: no verification possible (ip missing, /etc/hosts not bind-mounted)"
+        fi
+        return 0
+    fi
+    mod_network_layer1_status
+    mod_network_layer2_status
+    mod_network_layer3_status
+    _mod_network_resolv_status
+    mod_network_layer4_status
 }

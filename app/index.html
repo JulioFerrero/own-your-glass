@@ -6,36 +6,15 @@
 <title>own-your-glass</title>
 <link rel="stylesheet" href="fonts.css">
 <style>
-  /* ---------------------------------------------------------------------
-     own-your-glass — 10-foot control panel.
-
-     Design read: a living-room panel for a technical owner who wants to
-     verify their TV is locked down. Instrument/cockpit language: a ruled
-     status board, no cards, monospace readouts.
-
-     Rules this follows (tvos-design-guidelines + frontend-design):
-       DISTANCE-01  body >= 29px, titles >= 48px, buttons >= 29px
-       DISTANCE-06  TV-safe margins >= 60px
-       DISTANCE-07  no thin strokes: weights >= 500, borders >= 2px
-       FOCUS-01     focus is never colour alone: 4px rule + brightness + scale
-       FOCUS-05     large focus targets (rows 76px, keys >= 96px)
-       FOCUS-06     a default focused element on load
-       VISUAL_DENSITY 8  no card boxes; rules separate data; mono for numbers
-
-     Deliberately avoided (AI-generated tells): rounded card kit, gradient
-     washes, ALL-CAPS eyebrow labels, "a · b · c" meta strings, "WORD — text"
-     labels, neon glow, pure black, centred hero, emoji.
-     --------------------------------------------------------------------- */
-  /* webOS 4's web engine is Chromium 53: no grid (57), no flex gap (84), no
-     inset (87). Spacing in flex rows uses margins; grid has a flex fallback
-     in the @supports block below. */
+  /* webOS 4 runs Chromium 53: no grid (57), no flex gap (84), no inset (87).
+     Flex rows space with margins; grid falls back to flex in @supports below. */
   :root{
-    --ink:#161411;        /* warm charcoal, never pure black */
+    --ink:#161411;
     --ink-2:#1e1b17;
     --rule:#38322a;
     --text:#f4efe6;
     --muted:#a89e8e;
-    --amber:#e0a33e;      /* interaction accent, one only */
+    --amber:#e0a33e;
     --ok:#69bd7f;
     --warn:#e0a33e;
     --bad:#e2645a;
@@ -47,7 +26,6 @@
 
   .shell{height:100%;display:flex;flex-direction:column;padding:0 72px}
 
-  /* ---- header: one line, a sentence, not a badge ---- */
   header{display:flex;align-items:baseline;padding:44px 0 26px;
     border-bottom:2px solid var(--rule)}
   header .wordmark{font-size:40px;font-weight:600;letter-spacing:-.01em;margin-right:28px}
@@ -57,7 +35,6 @@
   header .verdict.bad b{color:var(--bad)}
   header .verdict.busy b{color:var(--amber)}
 
-  /* ---- body: two ruled columns, no cards ---- */
   .board{flex:1;display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);
     gap:0 72px;min-height:0;overflow:hidden}
   .col{display:flex;flex-direction:column;min-height:0;padding-top:22px}
@@ -74,7 +51,6 @@
   .sub .label{font-size:31px;font-weight:500;
     white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .sub .state{font-size:29px;color:var(--muted);text-align:right}
-  .sub .tally{font-size:25px;color:var(--muted);text-align:right}
   .sub.fail .state{color:var(--bad)}
   .sub.focus{border-left-color:var(--amber);background:var(--ink-2)}
   .sub.focus .label{font-weight:600;color:#fff}
@@ -87,31 +63,24 @@
   button .hint{display:block;font:500 23px/1.3 "IBM Plex Sans",sans-serif;
     color:var(--muted);margin-top:8px}
   button.wide{grid-column:1/-1}
-  button.primary{border-color:var(--amber);color:var(--amber);background:var(--ink-2)}
-  button.primary .hint{color:var(--muted)}
-  button.primary.focus{background:var(--amber);border-color:var(--amber);
-    color:#1d1608;box-shadow:inset 0 0 0 4px rgba(255,255,255,.35)}
-  button.primary.focus .hint{color:#4a3a17}
-  /* Focus must not resize the box: a scale() grows the element past its
-     column and overflow:auto clips it on the right. Use border + brightness
-     + an INSET ring, none of which change layout or can be clipped. */
+  button.primary{border-color:var(--amber);color:var(--amber)}
+  /* Focus must not change the box size: a scale() grows past the column and
+     overflow:auto clips it. Border, background and an inset ring cannot. */
   button.focus{border-color:var(--amber);background:#33291a;
     box-shadow:inset 0 0 0 4px rgba(224,163,62,.4)}
   button.focus .hint{color:var(--text)}
+  button.primary.focus{background:var(--amber);border-color:var(--amber);
+    color:#1d1608;box-shadow:inset 0 0 0 4px rgba(255,255,255,.35)}
   button.primary.focus .hint{color:#4a3a17}
   button.warnkey.focus{border-color:var(--bad);background:#2f1a18;
     box-shadow:inset 0 0 0 4px rgba(226,100,90,.35)}
-  button.focus .hint{color:var(--text)}
-  button.warnkey.focus .hint{color:var(--text)}
   .groupname{font-size:26px;color:var(--muted);margin:20px 0 12px}
-  /* on/off pairs: the name sits on the row and the console explains the
-     focused key, so the column fits without scrolling Restore network away */
+  /* Pair keys carry no hint (the console explains the focused key), so the
+     column fits without scrolling Restore network away. */
   .pair{display:grid;grid-template-columns:minmax(0,1fr) 1fr 1fr;gap:18px;
     align-items:center;margin-top:14px}
   .pair .pairname{font-size:26px;color:var(--muted)}
 
-  /* Chromium 53 (webOS 4) has no grid: the same boxes in flex. Percentages
-     and margins stand in for the fr tracks and the gaps. */
   @supports not (display:grid){
     .board{display:flex}
     .col{flex:none;width:calc((100% - 72px) * 1.35 / 2.35)}
@@ -129,10 +98,10 @@
     .pair button{margin-left:18px}
   }
 
-  /* ---- console ---- */
   .console{border-top:2px solid var(--rule);padding:18px 0 24px;height:236px;
     transition:height .28s ease-out;
     display:flex;flex-direction:column;min-height:0}
+  .shell.running .console{height:460px}
   .chead{display:flex;align-items:center;margin-bottom:12px}
   .chead h2{font-size:27px;font-weight:500;color:var(--muted);margin:0 26px 0 0}
   .prog{margin-left:auto;display:flex;align-items:center;font-size:25px;
@@ -144,26 +113,23 @@
   .prog.indet .bar i{width:40%;animation:sweep 1.15s ease-in-out infinite}
   .prog .done{color:var(--ok)} .prog .failed{color:var(--bad)}
   @keyframes sweep{0%{left:-40%}100%{left:100%}}
-  @media (prefers-reduced-motion: reduce){
-    .prog.indet .bar i{animation:none;left:0;width:100%;opacity:.5}
-  }
   #log{font:400 25px/1.5 "IBM Plex Mono",monospace;color:#ddd5c7;overflow:auto;
     min-height:0}
-  /* while a job runs, the log gets the space: the board shrinks and the
-     rows scroll, so the streaming output is the thing you can read. */
-  .shell.running .console{height:460px}
-  @media (prefers-reduced-motion: reduce){.console{transition:none}}
   #log .line{white-space:pre-wrap;opacity:1}
   #log .line.new{animation:lineIn .18s ease-out both}
-  /* console colours are brighter than the panel palette: 25px mono at 10 feet
-     needs more luminance than body text. */
+  /* Brighter than the panel palette: 25px mono at 10 feet needs the luminance. */
   #log .ok{color:#7fe0a0} #log .fail{color:#ff8074} #log .warn{color:#ffc061}
   #log .na{color:var(--muted)}
   #log .head{color:#fff;font-weight:600;margin-top:8px}
   #log .cmd{color:var(--muted)}
   #log .strong{font-weight:600}
   @keyframes lineIn{from{opacity:0;transform:translateY(3px)}to{opacity:1;transform:none}}
-  @media (prefers-reduced-motion: reduce){#log .line.new{animation:none}}
+
+  @media (prefers-reduced-motion: reduce){
+    .prog.indet .bar i{animation:none;left:0;width:100%;opacity:.5}
+    .console{transition:none}
+    #log .line.new{animation:none}
+  }
 </style>
 </head>
 <body>
@@ -221,8 +187,44 @@ var APPID = "org.ownyourglass.control";
 var ROOT  = "/var/lib/own-your-glass";
 var ALOG  = "/tmp/oyg-app.log";
 var DEMO  = /[?&]demo=1/.test(location.search);
+var MODULES = ["capture","mic","voice","logs","remoteone","apps","policy",
+               "services","debloat","network","perms","launcher"];
 
-/* ---------- luna: hold bridge refs, serialise ---------- */
+var PLAIN = {
+  NETWORK: "Network blocking", DNS: "DNS sinkhole", MICS: "Microphones",
+  VOICE: "Voice and transcription", DEBLOAT: "Debloat", APPS: "Hidden apps",
+  LAUNCHER: "Home screen", POLICY: "Consents and policy", SYSTEM: "System"
+};
+var STATE_WORD = { ok: "ok", warn: "note", fail: "problem" };
+var LABEL = { apply: "Apply hardening", check: "Check again", "revert-all": "Undo hardening",
+  "dns-on": "DNS blocking: turn on", "dns-off": "DNS blocking: turn off",
+  "home-clean": "Home screen: clean", "home-stock": "Home screen: stock",
+  "restore-net": "Restore network" };
+var HINT = {
+  "apply": "Installs the toolkit into /var/lib/own-your-glass, drops the boot hook, then applies every hardening module. That includes LG's ad and promo settings, the apps LG pushes onto the app bar, HbbTV red-button apps and the phone remote-control API. It also sets the Clean home layout and turns Variant C on (ConnMan's own DNS proxy off, so LG's services go through the blocklist too): Wi-Fi drops for 7-30 s, and the console says when the internet is back.",
+  "check": "Re-reads the status of all subsystems.",
+  "revert-all": "Runs oyg restore: every change this toolkit made is undone.",
+  "dns-on": "Starts the DNS sinkhole and points the TV's lookups at it.",
+  "dns-off": "Stops the DNS sinkhole and restores normal DNS.",
+  "restore-net": "Puts networking back to stock. Works with no connection.",
+  "home-clean": "Turns the home into a wallpaper with your apps docked underneath: the quick cards and recommendation shelves go, the banner area shows the own-your-glass wallpaper. The Recent inputs row goes too: use the Live TV tile or the input button. Kept at every boot.",
+  "home-stock": "Puts LG's own home screen layout back. Ad settings and hidden apps stay as they are."
+};
+
+var subs = [];
+var nav = [], idx = 0, navStarted = false;
+var job = null, logText = "";
+var busy = false, queued = null, busyUntil = 0, poller = null, ticker = null;
+var appRoot = null;
+
+function byId(id) { return document.getElementById(id); }
+function labelOf(a) { return LABEL[a] || a; }
+function hintFor(a) { return HINT[a] || "Press OK to run this."; }
+function esc(x) { return String(x).replace(/&/g,"&amp;").replace(/</g,"&lt;"); }
+function sq(s) { return "'" + String(s).replace(/'/g, "'\\''") + "'"; }
+
+/* Keep each PalmServiceBridge referenced until it calls back: a bridge that
+   is garbage-collected first never does. */
 var live = [];
 function ls2(uri, method, params, cb) {
   if (DEMO) { cb(null, { stdoutString: "" }); return; }
@@ -251,14 +253,6 @@ function sh(cmd, cb) {
   return chain;
 }
 
-/* ---------- plain-language naming ---------- */
-var PLAIN = {
-  NETWORK: "Network blocking", DNS: "DNS sinkhole", MICS: "Microphones",
-  VOICE: "Voice and transcription", DEBLOAT: "Debloat", APPS: "Hidden apps",
-  LAUNCHER: "Home screen", POLICY: "Consents and policy", SYSTEM: "System"
-};
-
-var subs = [];
 function parseFast(t) {
   subs = [];
   t.split("\n").forEach(function (l) {
@@ -271,31 +265,53 @@ function parseFast(t) {
   });
 }
 function stateOf(s) {
-  if (s.lines.some(function (x) { return x.level === "FAIL"; })) return "fail";
-  if (s.lines.some(function (x) { return x.level === "WARN"; })) return "warn";
-  return "ok";
+  function has(level) { return s.lines.some(function (x) { return x.level === level; }); }
+  return has("FAIL") ? "fail" : has("WARN") ? "warn" : "ok";
 }
-function esc(x) { return String(x).replace(/&/g,"&amp;").replace(/</g,"&lt;"); }
 
-/* ---------- focus: one cursor, spatial, never colour alone ---------- */
-var nav = [], idx = 0, navStarted = false;
+/* Until Apply hardening installs the toolkit, /var/lib/own-your-glass does
+   not exist: read the status with the copy bundled in the app. */
+function statusCmd() {
+  var f = "/scripts/status-fast.sh", a = "/applications/" + APPID + "/toolkit";
+  return "for f in " + ROOT + f + " /media/developer/apps/usr/palm" + a + f +
+         " /usr/palm" + a + f + "; do [ -r \"$f\" ] && exec sh \"$f\" 2>&1; done; " +
+         "echo 'SYSTEM|FAIL|status script not found (reinstall the app)'";
+}
+/* A failed call's error carries the shell's stderr, newlines escaped as \n,
+   and can run to pages. */
+function shortErr(e) {
+  var t = String(e), lines = t.split(/\\n|\n/), i;
+  for (i = 0; i < lines.length; i++)
+    if (/can't open|not found|No such|denied|refus|older than|not been tested/i.test(lines[i])) return lines[i].slice(0, 160);
+  return t.slice(0, 160);
+}
+function loadStatus() {
+  sh(statusCmd(), function (e, r) {
+    if (e) {
+      byId("verdict").textContent = shortErr(e);
+      appendLines("status check failed: " + String(e), false);
+      return;
+    }
+    parseFast(out(r)); render();
+  });
+}
 
+function setVerdict(cls, html) {
+  var v = byId("verdict");
+  if (cls) v.className = "verdict " + cls;
+  v.innerHTML = html;
+}
 function render() {
-  var ok = 0, bad = 0;
-  subs.forEach(function (s) { stateOf(s) === "fail" ? bad++ : ok++; });
+  var bad = subs.filter(function (s) { return stateOf(s) === "fail"; }).length;
+  if (bad) setVerdict("bad", "<b>" + bad + "</b> " + (bad === 1 ? "subsystem needs" : "subsystems need") + " attention");
+  else setVerdict("ok", "<b>" + subs.length + "</b> subsystems locked down");
 
-  var v = document.getElementById("verdict");
-  if (bad) { v.className = "verdict bad";
-    v.innerHTML = "<b>" + bad + "</b> " + (bad === 1 ? "subsystem needs" : "subsystems need") + " attention";
-  } else { v.className = "verdict ok";
-    v.innerHTML = "<b>" + subs.length + "</b> subsystems locked down"; }
-
-  document.getElementById("rows").innerHTML = subs.map(function (s, i) {
+  byId("rows").innerHTML = subs.map(function (s, i) {
     var st = stateOf(s);
     return '<div class="sub ' + st + '" data-kind="sub" data-i="' + i + '">' +
              '<span class="mark"></span>' +
              '<span class="label">' + esc(s.name) + "</span>" +
-             '<span class="state">' + (st === "ok" ? "ok" : st === "warn" ? "note" : "problem") + "</span>" +
+             '<span class="state">' + STATE_WORD[st] + "</span>" +
              "</div>";
   }).join("");
 
@@ -303,9 +319,8 @@ function render() {
   showFocused();
 }
 
-/* The app opens on Apply hardening. Later rebuilds (the status rows arrive
-   after the buttons, and are redrawn every 20 s) keep whatever has focus,
-   found by element, since the rows come first and shift every index. */
+/* Focus is kept by element: the status rows come before the buttons and are
+   redrawn every 20 s, which shifts every index. */
 function buildNav() {
   var was = nav[idx];
   nav = [].slice.call(document.querySelectorAll('[data-kind="sub"]'))
@@ -346,9 +361,8 @@ function move(dir) {
       perp = Math.abs((r.top + r.height / 2) - (cur.top + cur.height / 2));
     }
 
-    // Rank by: lines up with us > nearest in that direction > best centred.
-    // Alignment must OUTRANK distance, otherwise a distant element that
-    // happens to be centred wins over the one directly next to us.
+    // Alignment outranks distance, or a distant element that happens to be
+    // centred beats the one right next to the cursor.
     var aligned = overlap > 0;
     var better =
       (aligned && !bestAligned) ||
@@ -361,11 +375,19 @@ function move(dir) {
   if (best >= 0) { idx = best; paint(); showFocused(); }
 }
 
-var pinned = null;
+function showFocused() {
+  var el = nav[idx]; if (!el) return;
+  if (el.getAttribute("data-kind") === "sub") { showSub(parseInt(el.getAttribute("data-i"), 10)); return; }
+  var a = el.getAttribute("data-act");
+  clearLog(labelOf(a));
+  appendLines(hintFor(a), false);
+}
+function showSub(i) {
+  var s = subs[i]; if (!s) return;
+  clearLog(s.name + "  (" + (s.lines.length === 1 ? "1 check" : s.lines.length + " checks") + ")");
+  appendLines(s.lines.map(function (x) { return x.level + "  " + x.text; }).join("\n"), false);
+}
 
-/* Real `oyg` output prefixes every line with a [timestamp], so matching only
-   at the start of the line coloured nothing at all on a real run. Strip the
-   prefix first, then look at the level token. */
 function lineClass(l) {
   if (l.indexOf("@@EXIT:") === 0) return l === "@@EXIT:0" ? "ok strong" : "fail strong";
   if (/^==.*==$/.test(l)) return "head";
@@ -379,11 +401,8 @@ function lineClass(l) {
   if (/\bwarning\b/i.test(l)) return "warn";
   return "";
 }
-
-/* Append lines one <div> at a time so the console never re-renders and never
-   jumps; new lines fade in so it reads as a stream rather than a flicker. */
 function appendLines(text, animate) {
-  var box = document.getElementById("log");
+  var box = byId("log");
   var frag = document.createDocumentFragment();
   text.split("\n").forEach(function (l) {
     if (l === "") return;
@@ -399,59 +418,23 @@ function appendLines(text, animate) {
 function clearLog(title) {
   if (!job || job.finished) job = null;
   paintProgress();
-  document.getElementById("logtitle").textContent = title;
-  document.getElementById("log").innerHTML = "";
+  byId("logtitle").textContent = title;
+  byId("log").innerHTML = "";
   logText = "";
 }
-
-function showFocused() {
-  var el = nav[idx]; if (!el) return;
-  if (el.getAttribute("data-kind") === "sub") {
-    pinned = parseInt(el.getAttribute("data-i"), 10);
-    showSub(pinned);
-  } else {
-    pinned = null;
-    var a = el.getAttribute("data-act");
-    clearLog(labelOf(a));
-    appendLines(hintFor(a), false);
-  }
-}
-function showSub(i) {
-  var s = subs[i]; if (!s) return;
-  clearLog(s.name + "  (" + (s.lines.length === 1 ? "1 check" : s.lines.length + " checks") + ")");
-  appendLines(s.lines.map(function (x) { return x.level + "  " + x.text; }).join("\n"), false);
-}
-function hintFor(a) {
-  return {
-    "apply": "Installs the toolkit into /var/lib/own-your-glass, drops the boot hook, then applies every hardening module. That includes LG's ad and promo settings, the apps LG pushes onto the app bar, HbbTV red-button apps and the phone remote-control API. It also sets the Clean home layout and turns Variant C on (ConnMan's own DNS proxy off, so LG's services go through the blocklist too): Wi-Fi drops for 7-30 s, and the console says when the internet is back.",
-    "check": "Re-reads the status of all subsystems.",
-    "revert-all": "Runs oyg restore: every change this toolkit made is undone.",
-    "dns-on": "Starts the DNS sinkhole and points the TV's lookups at it.",
-    "dns-off": "Stops the DNS sinkhole and restores normal DNS.",
-    "restore-net": "Puts networking back to stock. Works with no connection.",
-    "home-clean": "Turns the home into a wallpaper with your apps docked underneath: the quick cards and recommendation shelves go, the banner area shows the own-your-glass wallpaper. The Recent inputs row goes too: use the Live TV tile or the input button. Kept at every boot.",
-    "home-stock": "Puts LG's own home screen layout back. Ad settings and hidden apps stay as they are."
-  }[a] || "Press OK to run this.";
-}
-
-/* ---------- data ---------- */
-var logText = "";
-var MODULES = ["capture","mic","voice","logs","remoteone","apps","policy",
-               "services","debloat","network","perms","launcher"];
-var job = null;   /* {act, startedAt, seen, total, lastLineAt, phase, finished, ok} */
 
 function fmtDur(ms) {
   var s = Math.round(ms / 1000);
   return s < 60 ? s + "s" : Math.floor(s / 60) + "m " + (s % 60 < 10 ? "0" : "") + s % 60 + "s";
 }
 function paintProgress() {
-  var shell = document.querySelector('.shell');
-  if (shell) shell.classList.toggle('running', !!(job && !job.finished));
-  var box = document.getElementById("prog");
+  var shell = document.querySelector(".shell");
+  if (shell) shell.classList.toggle("running", !!(job && !job.finished));
+  var box = byId("prog");
   if (!job) { box.style.display = "none"; return; }
   box.style.display = "flex";
-  var txt = document.getElementById("progtext");
-  var fill = document.getElementById("barfill");
+  var txt = byId("progtext");
+  var fill = byId("barfill");
   var now = Date.now();
 
   if (job.finished) {
@@ -477,48 +460,13 @@ function paintProgress() {
   }
 }
 
-/* Before Apply hardening has installed the toolkit, /var/lib/own-your-glass
-   does not exist yet: read the status with the copy bundled in the app. */
-function statusCmd() {
-  var f = "/scripts/status-fast.sh", a = "/applications/" + APPID + "/toolkit";
-  return "for f in " + ROOT + f + " /media/developer/apps/usr/palm" + a + f +
-         " /usr/palm" + a + f + "; do [ -r \"$f\" ] && exec sh \"$f\" 2>&1; done; " +
-         "echo 'SYSTEM|FAIL|status script not found (reinstall the app)'";
-}
-/* A failed call's text can be pages long (the shell's stderr inside the
-   service's error): the status line gets the line that names the problem,
-   the console gets all of it. */
-function shortErr(e) {
-  var t = String(e), lines = t.split(/\\n|\n/), i;
-  for (i = 0; i < lines.length; i++)
-    if (/can't open|not found|No such|denied|refus|older than|not been tested/i.test(lines[i])) return lines[i].slice(0, 160);
-  return t.slice(0, 160);
-}
-function loadStatus() {
-  sh(statusCmd(), function (e, r) {
-    if (e) {
-      document.getElementById("verdict").textContent = shortErr(e);
-      appendLines("status check failed: " + String(e), false);
-      return;
-    }
-    parseFast(out(r)); render();
-  });
-}
-
-var LABEL = { apply: "Apply hardening", check: "Check again", "revert-all": "Undo hardening",
-  "dns-on": "DNS blocking: turn on", "dns-off": "DNS blocking: turn off",
-  "home-clean": "Home screen: clean", "home-stock": "Home screen: stock",
-  "restore-net": "Restore network" };
-function labelOf(a) { return LABEL[a] || a; }
-
-var APP = null;
 function appDir() {
   return new Promise(function (res) {
-    if (APP) { res(APP); return; }
-    if (DEMO) { APP = "/tmp/demo"; res(APP); return; }
+    if (appRoot) { res(appRoot); return; }
+    if (DEMO) { appRoot = "/tmp/demo"; res(appRoot); return; }
     sh("for d in /media/developer/apps/usr/palm/applications/" + APPID +
        " /usr/palm/applications/" + APPID + "; do [ -d \"$d/toolkit\" ] && { echo $d; break; }; done 2>/dev/null",
-      function (e, r) { APP = (out(r) || "").trim().split("\n")[0] || ROOT; res(APP); });
+      function (e, r) { appRoot = (out(r) || "").trim().split("\n")[0] || ROOT; res(appRoot); });
   });
 }
 function cmdFor(act, dir) {
@@ -534,26 +482,18 @@ function cmdFor(act, dir) {
     "restore-net": "sh " + T + "/scripts/recover-network.sh"
   }[act];
 }
-function sq(s) { return "'" + String(s).replace(/'/g, "'\\''") + "'"; }
 
-var busy = false, poller = null, ticker = null, busyUntil = 0, queued = null;
 function paintQueued() {
-  var v = document.getElementById("verdict");
-  if (!busy || !queued) return;
-  v.innerHTML = "<b>queued</b> " + labelOf(queued) + " — starts when this finishes";
+  if (busy && queued) setVerdict("", "<b>queued</b> " + labelOf(queued) + " — starts when this finishes");
 }
-setInterval(function () {
-  if (busy && busyUntil && Date.now() > busyUntil) finishJob(false);
-}, 2000);
+function stopTimers() {
+  clearInterval(poller); clearInterval(ticker);
+  poller = ticker = null;
+}
 function run(act) {
-  /* Buttons never go fully dead: while a job runs the other actions are
-     deferred rather than dropped, and everything unlocks as soon as the
-     job's exit marker appears — not on a fixed timer. */
   if (busy) { queued = act; paintQueued(); return; }
   busy = true;
-  var v = document.getElementById("verdict");
-  v.className = "verdict busy";
-  v.innerHTML = "<b>running</b> " + labelOf(act) + "&hellip;";
+  setVerdict("busy", "<b>running</b> " + labelOf(act) + "&hellip;");
   appDir().then(function (dir) {
     var cmd = cmdFor(act, dir);
     clearLog(labelOf(act));
@@ -562,84 +502,60 @@ function run(act) {
             phase: (act === "apply" ? "Installing and hardening" : labelOf(act)),
             finished: false, ok: false };
     paintProgress();
-    /* The & must background the nohup itself. Writing
-       ": > LOG; nohup sh -c '...' >> LOG 2>&1; echo @@EXIT:$? >> LOG &"
-       backgrounds only the echo, so the shell WAITS for the job and
-       child_process.exec does not call back until it finishes — which
-       left the console frozen on the command line and the timer at 0s. */
-    if (poller) clearInterval(poller);
-    if (ticker) clearInterval(ticker);
+    stopTimers();
     poller = setInterval(function () { follow(); paintProgress(); }, 900);
     ticker = setInterval(paintProgress, 1000);
-    /* The previous job's log stays as .prev, so Apply right after Undo
-       does not wipe what Undo printed. */
+    /* The .prev copy keeps Undo's output when Apply follows it. The & must
+       background the nohup itself: placed after the echo it backgrounds only
+       the echo, the shell waits for the job, and exec does not call back. */
     exec("mv -f " + ALOG + " " + ALOG + ".prev 2>/dev/null; : > " + ALOG + "; nohup sh -c " + sq(cmd + " >> " + ALOG + " 2>&1; echo @@EXIT:$? >> " + ALOG) +
          " >/dev/null 2>&1 </dev/null &", function () {
       follow();
-      /* Watch the log for @@EXIT so the UI unlocks the moment the job is
-         done; the timer is only a backstop in case the marker never comes. */
+      /* a backstop in case @@EXIT never reaches the log */
       busyUntil = Date.now() + ((act === "apply" || act === "revert-all") ? 600000 :
                                 /^home-/.test(act) ? 120000 : 60000);
     });
   });
 }
-function finishJob(ok) {
+function finishJob() {
   if (!busy) return;
   busy = false;
-  if (poller) { clearInterval(poller); poller = null; }
-  if (ticker) { clearInterval(ticker); ticker = null; }
+  stopTimers();
   loadStatus();
-  if (queued) { var q = queued; queued = null; paintQueued(); run(q); }
-  else if (document.hidden) window.close();   /* left while it ran */
+  if (queued) { var q = queued; queued = null; run(q); }
+  else if (document.hidden) window.close();
 }
 function follow() {
   exec("tail -c 40000 " + ALOG + " 2>/dev/null", function (e, r) {
     if (e) return;
     var text = out(r);
-    if (text === logText) return;                 /* nothing new */
-    var delta = "";
+    if (text === logText) return;
     if (logText && text.lastIndexOf(logText, 0) === 0) {
-      delta = text.slice(logText.length);
-      appendLines(delta.replace(/^\n/, ""), true);          /* stream only what is new */
+      appendLines(text.slice(logText.length).replace(/^\n/, ""), true);
     } else {
-      document.getElementById("log").innerHTML = "";         /* truncated: full refresh */
-      delta = text;
+      byId("log").innerHTML = "";
       appendLines(text, false);
     }
     logText = text;
-    if (/@@EXIT:(\d+)/.test(text)) {
-      job && (job.finished = true, job.ok = RegExp.$1 === "0");
+
+    var exit = text.match(/@@EXIT:(\d+)/);
+    if (exit) {
+      if (job) { job.finished = true; job.ok = exit[1] === "0"; }
       paintProgress();
-      finishJob(RegExp.$1 === "0");
+      finishJob();
       return;
     }
-    if (job && delta) {
-      job.lastLineAt = Date.now();
-      /* "N of total" only means something for a full run: the home-screen
-         keys run one module and keep the indeterminate bar. */
-      var heads = text.match(/^==\s*([a-z]+):\s*harden\s*==$/gm);
-      if (heads && job.act === "apply") {
-        var total = MODULES.length;
-        var seen = heads.length;
-        if (!job.total && /install\.sh/.test(text) && !heads.length) job.phase = "Installing toolkit";
-        job.total = total;
-        job.seen = Math.min(seen, total);
-        var last = heads[heads.length - 1].replace(/^==\s*/, "").replace(/:.*$/, "");
-        job.phase = "Hardening " + last;
-      }
-      var m = text.match(/@@EXIT:(\d+)/);
-      if (m) {
-        job.finished = true;
-        job.ok = (m[1] === "0");
-        if (poller) { clearInterval(poller); poller = null; }
-        paintProgress();
-        setTimeout(function () { loadStatus(); }, 400);
-      }
+    if (!job || !text) return;
+    job.lastLineAt = Date.now();
+    var heads = job.act === "apply" && text.match(/^==\s*([a-z]+):\s*harden\s*==$/gm);
+    if (heads) {
+      job.total = MODULES.length;
+      job.seen = Math.min(heads.length, job.total);
+      job.phase = "Hardening " + heads[heads.length - 1].replace(/^==\s*/, "").replace(/:.*$/, "");
     }
   });
 }
 
-/* ---------- input ---------- */
 document.addEventListener("keydown", function (ev) {
   var k = ev.keyCode, h = true;
   if (k === 38) move("up");
@@ -665,7 +581,10 @@ document.addEventListener("click", function (ev) {
   if (el.getAttribute("data-act")) run(el.getAttribute("data-act"));
 });
 
-/* ---------- demo data, so the layout can be reviewed without the TV ---------- */
+setInterval(function () {
+  if (busy && busyUntil && Date.now() > busyUntil) finishJob();
+}, 2000);
+
 if (DEMO) {
   parseFast([
     "NETWORK|HEADER|Network blocking",
@@ -709,10 +628,9 @@ if (DEMO) {
 } else {
   loadStatus();
   setInterval(function () { if (!busy && !document.hidden) loadStatus(); }, 20000);
-  /* Leaving the app closes it. webOS otherwise keeps it loaded (~37 MB) with
-     the status poll running behind other apps for hours. A job still
-     running finishes first (finishJob closes then); it runs under nohup, so
-     closing never stops it. */
+  /* webOS keeps a hidden app loaded (~37 MB) with this poll running for
+     hours, so leaving closes it. A running job closes it from finishJob
+     instead; the job is under nohup, so closing never stops it. */
   document.addEventListener("visibilitychange", function () {
     if (document.hidden && !busy) window.close();
   });

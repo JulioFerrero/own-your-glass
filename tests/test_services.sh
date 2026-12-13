@@ -1,13 +1,8 @@
-# services module on upstart (webOS 4) and systemd (webOS 10).
-
 # shellcheck source=tests/upstart.sh
 . "$T_DIR/upstart.sh"
 
-# A webOS 4 TV like the 43UM7300: contentminer runs, iot-client is stopped,
-# the other targets don't exist. No systemctl; harden runs as root.
 _webos4() {
-    PATH=$T_STUBS:$T_BIN
-    stub id 'echo 0'
+    as_root
     upstart_stub
     upstart_job contentminer running "minimal-boot-done"
     upstart_job iot-client waiting "rest-boot-done"
@@ -57,8 +52,7 @@ test_restore_starts_contentminer_again() {
 }
 
 test_harden_on_systemd_still_uses_systemctl() {
-    PATH=$T_STUBS:$T_BIN
-    stub id 'echo 0'
+    as_root
     # shellcheck disable=SC2016 # expanded by the stub
     stub systemctl 'case $1 in list-unit-files) echo "contentminer.service enabled" ;; is-active) echo active ;; is-enabled) echo enabled ;; esac'
     load_module services

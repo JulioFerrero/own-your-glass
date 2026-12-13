@@ -1,18 +1,19 @@
-# install.sh: the boot hook it writes re-stops recorded services on every
-# boot, through upstart on webOS 4 and systemd on webOS 10.
-
 # shellcheck source=tests/upstart.sh
 . "$T_DIR/upstart.sh"
+# shellcheck source=tests/tv.sh
+. "$T_DIR/tv.sh"
 
-# _install — install into $T_TMP and leave a hardened TV's stop lists there.
-_install() {
-    PATH=$T_STUBS:$T_BIN
-    stub id 'echo 0'
+_run_install() {
+    as_root
     stub node
-    stub ip 'echo "default via 192.168.1.1 dev wlan0"'
     OYG_DST=$T_TMP/dst INITD=$T_TMP/initd OYG_FORCE_UNSUPPORTED=1 \
-        sh "$OYG_SRC/install.sh" >"$T_TMP/install.out" 2>&1 \
-        || fail "install failed: $(cat "$T_TMP/install.out")"
+        OYG_OTHER_APP=${OYG_OTHER_APP:-$T_TMP/no-app} \
+        sh "$OYG_SRC/install.sh" >"$T_TMP/install.out" 2>&1
+}
+
+_install() {
+    stub ip 'echo "default via 192.168.1.1 dev wlan0"'
+    _run_install || fail "install failed: $(cat "$T_TMP/install.out")"
     printf 'contentminer.service\n' >"$T_TMP/dst/services.stopped"
     printf 'avahi-daemon.service\ndmost.service\n' >"$T_TMP/dst/debloat.units.stopped"
 }
@@ -23,12 +24,21 @@ _boot() {
     OYG_HOOK_LATE_SECS=${OYG_HOOK_LATE_SECS:-0} sh "$T_TMP/initd/oyg" >"$T_TMP/boot.out" 2>&1
 }
 
-test_boot_hook_stops_recorded_services_through_upstart() {
-    _install
+_webos4_contentminer() {
     upstart_stub
-    upstart_job contentminer running "minimal-boot-done"
+    upstart_job contentminer "$1" "minimal-boot-done"
     upstart_job avahi-daemon running "minimal-boot-done"
     upstart_job required_dmost running "boot-done"
+}
+
+_watch_capture_once() {
+    sh "$T_TMP/dst/watch-capture.sh" & w=$!
+    sleep 1; kill "$w" 2>/dev/null; wait "$w" 2>/dev/null
+}
+
+test_boot_hook_stops_recorded_services_through_upstart() {
+    _install
+    _webos4_contentminer running
     _boot
     assert_contains "$(calls)" "initctl stop contentminer"
     assert_contains "$(calls)" "initctl stop avahi-daemon"
@@ -46,9 +56,7 @@ test_boot_hook_on_systemd_still_uses_systemctl() {
 }
 
 test_variant_c_refuses_without_systemd_and_touches_nothing() {
-    PATH=$T_STUBS:$T_BIN
     upstart_stub
-    stub mount
     mkdir -p "$OYG_ROOT"
     printf 'previous run\n' >"$OYG_ROOT/go-c.log"
     : >"$OYG_ROOT/go-c.done"
@@ -72,10 +80,7 @@ test_boot_hook_without_its_library_still_runs() {
 
 test_boot_hook_tells_a_job_that_was_not_running_apart() {
     _install
-    upstart_stub
-    upstart_job contentminer waiting "minimal-boot-done"
-    upstart_job avahi-daemon running "minimal-boot-done"
-    upstart_job required_dmost running "boot-done"
+    _webos4_contentminer waiting
     _boot
     assert_contains "$(cat "$T_TMP/dst/boot.log")" "services: contentminer.service was not running"
     assert_contains "$(cat "$T_TMP/dst/boot.log")" "debloat: stopped avahi-daemon.service"
@@ -95,9 +100,8 @@ test_boot_hook_late_pass_stops_a_job_upstart_started_later() {
 }
 
 test_network_module_skips_variant_c_without_systemd() {
-    PATH=$T_STUBS:$T_BIN
     upstart_stub
-    stub id 'echo 0'
+    as_root
     load_module network
     out=$(OYG_DNS_VARIANT_C=1 _mod_network_variant_c_harden "$OYG_SRC/scripts/dns.sh" 2>&1)
     assert_contains "$out" "Variant C skipped"
@@ -107,32 +111,19 @@ test_network_module_skips_variant_c_without_systemd() {
 test_boot_hook_skips_services_this_tv_does_not_have() {
     _install
     printf 'contentminer.service\nobjectdetection.service\n' >"$T_TMP/dst/services.stopped"
-    upstart_stub
-    upstart_job contentminer running "minimal-boot-done"
-    upstart_job avahi-daemon running "minimal-boot-done"
-    upstart_job required_dmost running "boot-done"
+    _webos4_contentminer running
     _boot
     assert_not_contains "$(cat "$T_TMP/dst/boot.log")" "could not stop objectdetection"
     assert_contains "$(cat "$T_TMP/dst/boot.log")" "services: stopped contentminer.service"
 }
 
 # The other project named Own Your Glass (fivefold3/own-your-glass) installs
-# to the same folder. Installing over it, or uninstalling with rm -rf, would
+# to the same folder: installing over it, or uninstalling with rm -rf, would
 # wreck its state and backups.
-_install_next_to_other_oyg() {
-    PATH=$T_STUBS:$T_BIN
-    stub id 'echo 0'
-    stub node
-    OYG_OTHER_APP=$T_TMP/no-app
-    export OYG_OTHER_APP
-    OYG_DST=$T_TMP/dst INITD=$T_TMP/initd OYG_FORCE_UNSUPPORTED=1 \
-        sh "$OYG_SRC/install.sh" >"$T_TMP/install.out" 2>&1
-}
-
 test_install_refuses_next_to_the_other_toolkits_boot_hook() {
     mkdir -p "$T_TMP/initd"
     : >"$T_TMP/initd/own-your-glass"
-    _install_next_to_other_oyg && fail "install went ahead: $(cat "$T_TMP/install.out")"
+    _run_install && fail "install went ahead: $(cat "$T_TMP/install.out")"
     assert_contains "$(cat "$T_TMP/install.out")" "fivefold3/own-your-glass"
     [ -e "$T_TMP/dst/oyg" ] && fail "install copied files anyway"
     [ -e "$T_TMP/initd/oyg" ] && fail "install wrote its boot hook anyway"
@@ -141,7 +132,7 @@ test_install_refuses_next_to_the_other_toolkits_boot_hook() {
 
 test_install_refuses_over_the_other_toolkits_state_folder() {
     mkdir -p "$T_TMP/dst/state/policy"
-    _install_next_to_other_oyg && fail "install went ahead"
+    _run_install && fail "install went ahead"
     [ -e "$T_TMP/dst/oyg" ] && fail "install copied files anyway"
     return 0
 }
@@ -149,11 +140,7 @@ test_install_refuses_over_the_other_toolkits_state_folder() {
 test_install_refuses_when_only_the_other_app_is_installed() {
     mkdir -p "$T_TMP/app"
     OYG_OTHER_APP=$T_TMP/app
-    PATH=$T_STUBS:$T_BIN
-    stub id 'echo 0'
-    stub node
-    OYG_DST=$T_TMP/dst INITD=$T_TMP/initd OYG_FORCE_UNSUPPORTED=1 OYG_OTHER_APP=$T_TMP/app \
-        sh "$OYG_SRC/install.sh" >"$T_TMP/install.out" 2>&1 && fail "install went ahead"
+    _run_install && fail "install went ahead"
     return 0
 }
 
@@ -170,18 +157,14 @@ test_uninstall_keeps_a_folder_the_other_toolkit_uses() {
 }
 
 test_capture_watcher_leaves_a_symlink_alone() {
-    in_container || skip "needs a throwaway container"
+    container_only
     _install
-    printf 'keep' >"$T_TMP/target" && chmod 644 "$T_TMP/target"
-    rm -f /tmp/capture.rgb && ln -s "$T_TMP/target" /tmp/capture.rgb
-    sh "$T_TMP/dst/watch-capture.sh" & w=$!
-    sleep 1; kill "$w" 2>/dev/null; wait "$w" 2>/dev/null
+    tv_capture_symlink
+    _watch_capture_once
     rm -f /tmp/capture.rgb
     assert_eq "$(file_mode "$T_TMP/target")" "644"
-    # A real capture file is still tightened.
-    printf 'rgb' >/tmp/capture.rgb && chmod 644 /tmp/capture.rgb
-    sh "$T_TMP/dst/watch-capture.sh" & w=$!
-    sleep 1; kill "$w" 2>/dev/null; wait "$w" 2>/dev/null
+    tv_capture_file
+    _watch_capture_once
     assert_eq "$(file_mode /tmp/capture.rgb)" "0"
     rm -f /tmp/capture.rgb
 }

@@ -1,10 +1,7 @@
-# policy module: which consents Jobs B and C decline, and the dry run (#16).
-
-# A TV's consent files under $T_TMP: the eula list (Job B) and one SDX
-# store (Job C) in the shape webOS 10 and 11 write. Nothing else exists, so
-# Jobs D to F find nothing to do.
+# The eula list (Job B) and one SDX store (Job C) in the shape webOS 10 and 11
+# write. No other policy file exists, so Jobs D to F find nothing to do.
 _policy_tv() {
-    stub id 'echo 0'
+    as_root
     P=$T_TMP/tv
     mkdir -p "$P"
     POLICY_FLAG=$P/webosbrew_block_updates
@@ -51,7 +48,7 @@ test_the_list_limits_job_c_too() {
 test_the_boot_hook_keeps_the_list_without_the_variable() {
     _policy_tv
     OYG_TOS_IDS="S_VNG" mod_policy_harden >/dev/null 2>&1
-    # The boot hook runs 'oyg harden --only policy' with no OYG_TOS_IDS.
+    # The boot hook runs 'oyg harden --only policy' with no OYG_TOS_IDS (#16).
     unset OYG_TOS_IDS
     mod_policy_harden >/dev/null 2>&1
     assert_eq "$(_sdx_status)" "S_TAG W S_VNG D S_ADG A S_PRG A S_SVC A "

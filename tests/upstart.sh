@@ -1,11 +1,5 @@
-# tests/upstart.sh — a fake upstart (initctl 1.10) answering like webOS 4.
-#
-#   upstart_job <job> running|waiting [start-on]   add a job
-#   upstart_stub                                   put initctl on PATH
-#
-# Job state lives in $T_TMP/jobs/<job>: line 1 is the goal/state, line 2 the
-# "start on" condition (empty: started by hand only).
-
+# initctl 1.10 as webOS 4 answers. $T_TMP/jobs/<job>: line 1 the status,
+# line 2 its "start on" (empty: started by hand only).
 upstart_job() {
     mkdir -p "$T_TMP/jobs"
     case $2 in

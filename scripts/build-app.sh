@@ -1,19 +1,4 @@
 #!/bin/sh
-# build-app.sh — package app/ into an installable webOS .ipk
-#
-# An .ipk is an `ar` archive of three members:
-#   debian-binary   the literal string "2.0\n"
-#   control.tar.gz  package metadata (Package/Version/Architecture/…)
-#   data.tar.gz     the payload, rooted at usr/palm/applications/<appId>/
-#
-# We build it here rather than with ares-cli so the whole toolkit stays
-# dependency-free: macOS ships `ar` and `tar`.
-#
-# Install on the TV with (HBChannel already exposes an installer):
-#   luna-send -n 1 -f luna://org.webosbrew.hbchannel.service/install \
-#     '{"id":"<appId>","ipkUrl":"http://<host>/<file>.ipk","ipkHash":"<sha256>"}'
-#
-# Usage: scripts/build-app.sh [app-dir] [out-dir]
 set -eu
 
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -21,31 +6,27 @@ REPO=$(CDPATH= cd -- "$HERE/.." && pwd)
 SRC=${1:-$REPO/app}
 DIST=${2:-$REPO/dist}
 
-[ -f "$SRC/appinfo.json" ] || { echo "build-app: no appinfo.json in $SRC" >&2; exit 1; }
+die() { echo "build-app: $*" >&2; exit 1; }
 
+[ -f "$SRC/appinfo.json" ] || die "no appinfo.json in $SRC"
 json() { sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$SRC/appinfo.json" | head -1; }
 ID=$(json id)
 VER=$(json version)
-[ -n "$ID" ] || { echo "build-app: appinfo.json has no id" >&2; exit 1; }
+[ -n "$ID" ] || die "appinfo.json has no id"
 [ -n "$VER" ] || VER=0.0.0
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
-# macOS tar injects AppleDouble resource-fork members (._name) unless this is
-# set. They would end up inside the installed app directory and confuse the
-# webOS app manager.
+# Without it macOS tar adds AppleDouble members (._name), which end up in the
+# installed app and confuse the webOS app manager.
 COPYFILE_DISABLE=1
 export COPYFILE_DISABLE
 
-# --- data ---
 PAYLOAD="$WORK/data/usr/palm/applications/$ID"
 mkdir -p "$PAYLOAD"
 cp -R "$SRC"/. "$PAYLOAD"/
 
-# Bundle the toolkit itself: installing the app installs own-your-glass.
-# The app's APPLY button runs <appdir>/toolkit/install.sh, so a single app
-# install is all an operator needs — no separate scp/ssh step.
 TOOLKIT="$PAYLOAD/toolkit"
 mkdir -p "$TOOLKIT"
 for d in modules scripts lib etc; do
@@ -58,8 +39,8 @@ find "$TOOLKIT" -name '._*' -delete 2>/dev/null
 find "$TOOLKIT" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null
 echo "bundled toolkit: $(find "$TOOLKIT" -type f | wc -l | tr -d ' ') files"
 
-# Package metadata, as ares-package writes it. The TV installs without it,
-# but the webosbrew store's checker reads the app id from here.
+# The TV installs without it, but the webosbrew store's checker reads the app
+# id from here, as ares-package writes it.
 mkdir -p "$WORK/data/usr/palm/packages/$ID"
 printf '{\n  "id": "%s",\n  "version": "%s",\n  "app": "%s",\n  "services": []\n}\n' \
     "$ID" "$VER" "$ID" > "$WORK/data/usr/palm/packages/$ID/packageinfo.json"
@@ -68,9 +49,8 @@ printf '{\n  "id": "%s",\n  "version": "%s",\n  "app": "%s",\n  "services": []\n
 # store opens them by exact name.
 ( cd "$WORK/data" && tar czf "$WORK/data.tar.gz" usr )
 
-# --- control ---
-# The same fields ares-package writes. The store's checker flags a package
-# without Installed-Size and the two webOS-* fields as assembled by hand.
+# The store's checker flags a package without Installed-Size and the two
+# webOS-* fields as assembled by hand.
 SIZE=$(find "$WORK/data" -type f -exec cat {} + | wc -c | tr -d ' ')
 mkdir -p "$WORK/control"
 cat > "$WORK/control/control" <<EOF
@@ -89,11 +69,8 @@ EOF
 
 printf '2.0\n' > "$WORK/debian-binary"
 
-# --- ar ---
-# NOTE: macOS /usr/bin/ar CANNOT build an ipk. BSD ar treats the archive as a
-# Mach-O static library: it injects a `__.SYMDEF SORTED` member and the real
-# members become unreadable ("not a mach-o file"). So we write the ar container
-# ourselves — the format is a header plus per-member 60-byte headers.
+# macOS /usr/bin/ar cannot build an ipk: it treats the archive as a Mach-O
+# library, adds a __.SYMDEF SORTED member and the rest become unreadable.
 mkdir -p "$DIST"
 OUT="$DIST/$ID-$VER.ipk"
 rm -f "$OUT"
@@ -108,20 +85,16 @@ with open(out, "wb") as fh:
         name = os.path.basename(path)
         if len(name) > 15:
             raise SystemExit("app: member name too long for ar: %s" % name)
-        hdr = name.ljust(16)                  # Debian-style: no "/" terminator, the store reads exact names
-        hdr += "0".ljust(12)                  # mtime
-        hdr += "0".ljust(6)                   # uid
-        hdr += "0".ljust(6)                   # gid
-        hdr += "100644".ljust(8)              # mode
-        hdr += str(len(data)).ljust(10)       # size
-        hdr += "`\n"                          # magic
+        # name, mtime, uid, gid, mode, size. No "/" after the name (Debian
+        # style): the store opens members by exact name.
+        hdr = "%-16s%-12s%-6s%-6s%-8s%-10s`\n" % (name, "0", "0", "0", "100644", len(data))
         fh.write(hdr.encode("ascii"))
         fh.write(data)
         if len(data) % 2:
             fh.write(b"\n")
 PYEOF
 
-# verify the container round-trips (macOS ar can't read it, so parse it here)
+# macOS ar cannot read it back either: check it here.
 python3 - "$OUT" <<'PYEOF'
 import sys
 data = open(sys.argv[1], "rb").read()
@@ -138,11 +111,8 @@ PYEOF
 
 SHA=$(shasum -a 256 "$OUT" | awk '{print $1}')
 
-# --- Homebrew Channel manifest ---
-# What the webosbrew app store reads. It is published as a release asset
-# under a fixed name (releases/latest/download/<appId>.manifest.json), so the
-# store follows new releases without a change on its side; the ipk URL names
-# the version, so the hash always matches the file it points at.
+# Launchers and stores install from releases/latest/download/<appId>.manifest.json:
+# its name and the fields id, version, ipkUrl and ipkHash.sha256 must not change.
 REPO_URL=https://github.com/${OYG_REPO:-JulioFerrero/own-your-glass}
 python3 - "$SRC/appinfo.json" "$DIST/$ID.manifest.json" "$REPO_URL" "$(basename "$OUT")" "$SHA" <<'PYEOF'
 import json, sys

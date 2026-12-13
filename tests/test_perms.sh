@@ -1,5 +1,3 @@
-# perms module: the "not writable by group/other" check.
-
 test_mode_without_group_or_other_write_is_safe() {
     load_module perms
     touch "$T_TMP/f" && chmod 644 "$T_TMP/f"

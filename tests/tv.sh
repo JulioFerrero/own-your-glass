@@ -1,8 +1,19 @@
-# tests/tv.sh — a TV-shaped filesystem for container-only tests, and a check
-# that an oyg command changed nothing on it. Source from a test file.
+use_tv() {
+    container_only
+    OYG_ROOT=/var/lib/own-your-glass
+    export OYG_ROOT
+    tv_files "$@"
+}
 
-# tv_files [fresh] — TV files at their real paths (webOS 10 shape). Without
-# "fresh", also an earlier harden's state: $OYG_ROOT, blocklists, hosts copy.
+tv_capture_file() {
+    printf 'rgb' >/tmp/capture.rgb && chmod 644 /tmp/capture.rgb
+}
+
+tv_capture_symlink() {
+    printf 'keep' >"$T_TMP/target" && chmod 644 "$T_TMP/target"
+    rm -f /tmp/capture.rgb && ln -s "$T_TMP/target" /tmp/capture.rgb
+}
+
 tv_files() {
     # The container is shared by every test in this run: start clean.
     rm -rf /tmp/var /tmp/app.voice.log /tmp/capture.rgb /var/luna /var/lib/misc \
@@ -12,7 +23,7 @@ tv_files() {
         /mnt/lg/cmn_data/admanager/cookie /usr/sbin /usr/bin /opt/tv
     printf 'Oct 26 voice transcript\n' >/tmp/var/log/messages
     printf 'voice\n' >/tmp/app.voice.log
-    printf 'rgb' >/tmp/capture.rgb && chmod 644 /tmp/capture.rgb
+    tv_capture_file
     printf '#!/bin/sh\n' >/usr/bin/vtCaptureTestSuite && chmod 755 /usr/bin/vtCaptureTestSuite
     for b in voiceinput voiceconductor uploadd performer nlpmanager iconnectivity amazon-alexa-adapter; do
         printf '#!/bin/sh\n' >"/usr/sbin/$b" && chmod 755 "/usr/sbin/$b"
@@ -41,19 +52,16 @@ tv_files() {
     printf '%s\n' mic.applied=1 logs.applied=1 capture.applied=1 >"$OYG_ROOT/state"
 }
 
-# device_stubs — fake device commands. Reads answer; changes are logged.
 device_stubs() {
     stub luna-send 'echo "{\"returnValue\":true}"'
     stub luna-send-pub 'echo "{\"returnValue\":true}"'
     # shellcheck disable=SC2016 # $1 belongs to the stub
     stub systemctl 'case $1 in is-active) echo active ;; is-enabled) echo enabled ;; esac'
-    for c in mount umount ip iptables ip6tables route node; do stub "$c"; done
+    for c in ip iptables ip6tables route node; do stub "$c"; done
     [ -x "$T_STUBS/chattr" ] || stub chattr
 }
 
-# fs_state — every path outside the kernel trees, the sources and this
-# test's temp dir, with mode; files also with mtime (a truncate of an empty
-# file shows) and checksum.
+# mtime too: truncating an already empty file changes nothing else.
 fs_state() {
     find / \( -path /proc -o -path /sys -o -path /dev -o -path "$OYG_SRC" -o -path "$T_TMP" \) -prune \
         -o -print 2>/dev/null | sort | while IFS= read -r f; do
@@ -65,8 +73,6 @@ fs_state() {
     done
 }
 
-# assert_oyg_changes_nothing <oyg args...> — run oyg with every opt-in flag
-# and fail on any changed file or any device-changing command.
 assert_oyg_changes_nothing() {
     device_stubs
     fs_state >"$T_TMP/before"

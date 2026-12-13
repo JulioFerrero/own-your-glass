@@ -1,15 +1,15 @@
-# debloat module, services pass, on upstart (webOS 4) and systemd (webOS 10).
-
 # shellcheck source=tests/upstart.sh
 . "$T_DIR/upstart.sh"
 
+_root_tv() {
+    as_root
+    luna_says '{"returnValue":true}'
+}
+
 # The 43UM7300's debloat targets: avahi and rdxd respawn, dmost runs as
-# required_dmost. The rest of the list doesn't exist on webOS 4.
+# required_dmost. The rest of the list does not exist on webOS 4.
 _webos4() {
-    PATH=$T_STUBS:$T_BIN
-    stub id 'echo 0'
-    stub luna-send 'echo "{\"returnValue\":true}"'
-    stub mount
+    _root_tv
     upstart_stub
     upstart_job avahi-daemon running "minimal-boot-done"
     upstart_job avahi-adaptor running "started avahi-daemon"
@@ -52,20 +52,15 @@ test_restore_starts_the_jobs_again() {
 }
 
 test_without_an_init_tool_the_other_passes_still_run() {
-    PATH=$T_STUBS:$T_BIN
-    stub id 'echo 0'
-    stub luna-send 'echo "{\"returnValue\":true}"'
+    _root_tv
     load_module debloat
     mod_debloat_harden >"$T_TMP/out" 2>&1
     assert_not_contains "$(cat "$T_TMP/out")" "systemctl not found"
-    assert_contains "$(calls)" "luna-send"   # pass 3 (background apps) ran
+    assert_contains "$(calls)" "luna-send"   # the background-apps pass ran
 }
 
 test_harden_on_systemd_still_uses_systemctl() {
-    PATH=$T_STUBS:$T_BIN
-    stub id 'echo 0'
-    stub luna-send 'echo "{\"returnValue\":true}"'
-    stub mount
+    _root_tv
     # shellcheck disable=SC2016 # expanded by the stub
     stub systemctl 'case $1 in list-unit-files) echo "avahi-daemon.service enabled" ;; is-active) echo active ;; is-enabled) echo enabled ;; esac'
     load_module debloat
