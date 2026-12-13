@@ -13,8 +13,8 @@
 
 set -u
 case ${1:-} in
-    "") sed -n '2,12s/^# \{0,1\}//p' "$0"; exit 64 ;;
-    -h | --help) sed -n '2,12s/^# \{0,1\}//p' "$0"; exit 0 ;;
+    "") sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; exit 64 ;;
+    -h | --help) sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; exit 0 ;;
 esac
 REPO=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 TV=${OYG_TV:?set OYG_TV to the TV as ssh reaches it, like root@<tv-ip>}
