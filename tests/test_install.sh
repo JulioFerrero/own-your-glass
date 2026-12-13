@@ -18,10 +18,10 @@ _install() {
     printf 'avahi-daemon.service\ndmost.service\n' >"$T_TMP/dst/debloat.units.stopped"
 }
 
-# The hook's late pass waits OYG_HOOK_LATE_SECS (120 on a TV); 0 here so no
-# test leaves a sleeper behind.
+# The hook's late pass waits OYG_HOOK_LATE_SECS (120 on a TV); 0 here. It runs
+# in the background with fd 3 open, so cat ends only once it has ended too.
 _boot() {
-    OYG_HOOK_LATE_SECS=${OYG_HOOK_LATE_SECS:-0} sh "$T_TMP/initd/oyg" >"$T_TMP/boot.out" 2>&1
+    OYG_HOOK_LATE_SECS=${OYG_HOOK_LATE_SECS:-0} sh "$T_TMP/initd/oyg" 3>&1 >"$T_TMP/boot.out" 2>&1 | cat
 }
 
 _webos4_contentminer() {
@@ -92,10 +92,27 @@ test_boot_hook_late_pass_stops_a_job_upstart_started_later() {
     upstart_job contentminer waiting "rest-boot-done"
     upstart_job avahi-daemon waiting "minimal-boot-done"
     upstart_job required_dmost waiting "boot-done"
-    OYG_HOOK_LATE_SECS=2 _boot
+    OYG_HOOK_LATE_SECS=3 _boot &
+    boot=$!
+    n=0
+    until grep -q 'boot-hook done' "$T_TMP/dst/boot.log" 2>/dev/null; do
+        n=$((n + 1))
+        [ "$n" -lt 20 ] || fail "the hook never finished: $(cat "$T_TMP/boot.out")"
+        sleep 1
+    done
     upstart_job contentminer running "rest-boot-done"   # its start event comes after the hook
-    sleep 4
+    wait "$boot"
     assert_eq "$(initctl status contentminer)" "contentminer stop/waiting"
+    assert_contains "$(cat "$T_TMP/dst/boot.log")" "services, late: stopped contentminer.service"
+}
+
+# A test that ended before the late pass would leave it running, to write into
+# a folder already removed.
+test_a_boot_hook_test_waits_for_the_late_pass() {
+    _install
+    # shellcheck disable=SC2016 # expanded by the stub
+    stub systemctl 'case $1 in list-unit-files) printf "%s enabled\n" contentminer.service ;; esac'
+    OYG_HOOK_LATE_SECS=2 _boot
     assert_contains "$(cat "$T_TMP/dst/boot.log")" "services, late: stopped contentminer.service"
 }
 
