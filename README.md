@@ -408,15 +408,16 @@ The full list, with how each limit was verified, is in
 
 ## Tests
 
-`tests/run.sh` runs the test suite in any POSIX shell. Run it in an old BusyBox (the TV's shell
-family) and in dash. The image is BusyBox 1.26 because the `busybox:1.24` image has an old
-manifest format Docker (containerd 2.1+) no longer pulls; 1.26.2 fails the same ways 1.24.1 does
-(`$((8#..))`, `ls --long-options`), and the scripts are also run on webOS 4's own 1.24.1.
+`tests/run.sh` runs the test suite in any POSIX shell, its test files side by side.
+`tests/all.sh` runs it everywhere it has to pass, at the same time: sh, dash, and BusyBox 1.25
+and 1.37 in Docker, one container per test file. webOS 4 ships BusyBox 1.24.1 and webOS 10 ships
+1.35. The `busybox:1.24` image has an old manifest format Docker (containerd 2.1+) no longer
+pulls, and 1.25 fails the same ways 1.24.1 does (`$((8#..))`, `ls --long-options`). The scripts
+are also run on webOS 4's own 1.24.1.
 
 ```sh
-docker run --rm --platform linux/amd64 -e OYG_TEST_CONTAINER=1 \
-    -v "$PWD":/oyg:ro -w /oyg busybox:1.26 sh tests/run.sh
-dash tests/run.sh
+sh tests/all.sh     # everything, about 2.5 minutes
+sh tests/run.sh     # this shell only, about 35 seconds
 ```
 
 `OYG_TEST_CONTAINER=1` turns on the tests that build a TV-shaped filesystem at real paths
