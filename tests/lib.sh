@@ -9,10 +9,10 @@ xargs env expr od id uname printf echo true false test sync timeout nohup"
 
 # t_setup — fresh temp dir, OYG_ROOT inside it, and a PATH of stubs plus the
 # plain tools above. Everything is removed when the test's subshell exits,
-# Ctrl-C too. pidof, pgrep, mount and umount start as stubs, so a test
-# finds no real process by name and reaches no service, mount or luna call
-# unless it stubs the command. The one /proc scan a module does (debloat's
-# cmd: match) only matches LG's iotjs running familycare, never a dev box.
+# Ctrl-C too. pidof, pgrep, mount and umount start as stubs, and OYG_PROC
+# (the /proc that process lookups scan) is an empty folder, so a test finds
+# no real process and reaches no service, mount or luna call unless it stubs
+# the command or adds a fake process under $OYG_PROC.
 t_setup() {
     T_TMP=$(mktemp -d "${TMPDIR:-/tmp}/oyg-test.XXXXXX") || exit 1
     trap 'rm -rf "$T_TMP"' EXIT
@@ -28,7 +28,9 @@ t_setup() {
         case $_path in /*) ln -s "$_path" "$T_BIN/$_tool" ;; esac
     done
     PATH="$T_STUBS:$T_BIN"
-    export OYG_ROOT T_TMP T_CALLS PATH
+    OYG_PROC="$T_TMP/proc"
+    mkdir -p "$OYG_PROC"
+    export OYG_ROOT OYG_PROC T_TMP T_CALLS PATH
     for c in pidof pgrep; do stub "$c" 'exit 1'; done
     for c in mount umount; do stub "$c"; done
 }

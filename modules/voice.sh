@@ -55,21 +55,13 @@ _mod_voice_path_mode() {
 }
 
 # _mod_voice_pids_for <process-name>
-#   Echo PIDs of <process-name> (basename match), one per line, or empty
-#   if none. Prefers `pidof` (busybox / procps), falls back to
-#   `pgrep -x`. Tolerant of a missing tool: returns empty.
+#   Echo PIDs of <process-name>, one per line, or empty if none. By
+#   executable path as well as by name (oyg_pids_named): voiceinput_hidraw
+#   is longer than the 15 characters pidof compares on some firmware, and
+#   a lookup that misses it leaves the remote's mic running while status
+#   says "process gone" (#14).
 _mod_voice_pids_for() {
-    proc=$1
-    [ -z "$proc" ] && return 0
-    if have pidof; then
-        pidof "$proc" 2>/dev/null | tr ' ' '\n' | grep -v '^$' || true
-        return 0
-    fi
-    if have pgrep; then
-        pgrep -x -- "$proc" 2>/dev/null || true
-        return 0
-    fi
-    return 0
+    oyg_pids_named "$1"
 }
 
 # _mod_voice_kill <process-name>
@@ -197,10 +189,9 @@ mod_voice_harden() {
     # re-exec one of the binaries as it dies hits the bind immediately
     # (and the chmod 000 makes even the loader fail to map it).
     # We kill each binary's basename regardless of whether the bind
-    # succeeded for that particular path, because the process names
-    # match the basenames on this device (verified:
-    # /usr/sbin/voiceinput_hidraw runs as PID <n> with comm
-    # "voiceinput_hidraw"; likewise voiceinput, voiceconductor).
+    # succeeded for that particular path. The lookup goes by executable
+    # path too: on some firmware the process name is cut to 15 characters
+    # ("voiceinput_hidr") and pidof alone never finds it (#14).
     for path in $VOICE_TARGETS; do
         [ -z "$path" ] && continue
         case "$path" in

@@ -231,11 +231,13 @@ _mod_debloat_argv_matches() {
 }
 
 # _mod_debloat_pids_for <process>
-#   Print PIDs of <process> (basename match), one per line. Empty if
-#   none. Prefers pidof, falls back to pgrep -x. Returns empty for an
-#   empty <process> (familycare has no matching basename; per the brief
-#   we treat a missing process as normal). cmd:<exe>:<text> matches by
-#   program and argument instead (see _mod_debloat_argv_matches).
+#   Print PIDs of <process>, one per line, by name or executable path
+#   (oyg_pids_named: five of the binaries below have names longer than
+#   the 15 characters pidof compares on some firmware). Empty if none.
+#   Returns empty for an empty <process> (familycare has no matching
+#   basename; per the brief we treat a missing process as normal).
+#   cmd:<exe>:<text> matches by program and argument instead (see
+#   _mod_debloat_argv_matches).
 _mod_debloat_pids_for() {
     proc=$1
     [ -z "$proc" ] && return 0
@@ -244,22 +246,14 @@ _mod_debloat_pids_for() {
             spec=${proc#cmd:}
             exe=${spec%%:*}
             text=${spec#*:}
-            for d in /proc/[0-9]*; do
-                [ "${d#/proc/}" = "$$" ] && continue
+            for d in "$OYG_PROC"/[0-9]*; do
+                [ "${d##*/}" = "$$" ] && continue
                 _mod_debloat_argv_matches "$d/cmdline" "$exe" "$text" \
-                    && printf '%s\n' "${d#/proc/}"
+                    && printf '%s\n' "${d##*/}"
             done
             return 0 ;;
     esac
-    if have pidof; then
-        pidof "$proc" 2>/dev/null | tr ' ' '\n' | grep -v '^$' || true
-        return 0
-    fi
-    if have pgrep; then
-        pgrep -x -- "$proc" 2>/dev/null || true
-        return 0
-    fi
-    return 0
+    oyg_pids_named "$proc"
 }
 
 # _mod_debloat_stop_unit <unit>

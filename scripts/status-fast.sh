@@ -130,9 +130,19 @@ nv=0
 for b in /usr/sbin/voiceinput /usr/sbin/voiceinput_hidraw /usr/sbin/voiceconductor; do
     is_mount "$b" && nv=$((nv + 1))
 done
-[ "$nv" -ge 3 ] \
-    && printf 'VOICE|OK|%s voice binaries neutralised\n' "$nv" \
-    || printf 'VOICE|WARN|only %s of 3 voice binaries are bound\n' "$nv"
+# A bound binary still running is not stopped. By executable path too: the
+# process name of voiceinput_hidraw is cut to 15 characters (#14).
+vrun=""
+for p in voiceinput voiceinput_hidraw voiceconductor; do
+    [ -n "$(oyg_pids_named "$p")" ] && vrun="$vrun $p"
+done
+if [ -n "$vrun" ]; then
+    printf 'VOICE|FAIL|still running:%s\n' "$vrun"
+elif [ "$nv" -ge 3 ]; then
+    printf 'VOICE|OK|%s voice binaries neutralised\n' "$nv"
+else
+    printf 'VOICE|WARN|only %s of 3 voice binaries are bound\n' "$nv"
+fi
 
 # --------------------------------------------------------------- DEBLOAT ----
 grp DEBLOAT "Debloat"
@@ -148,7 +158,7 @@ printf 'DEBLOAT|%s|%s of %s neutralised binaries bound\n' "$([ "$nb" -ge "$nt" ]
 alive=""
 for p in mycar buddyconnector alwaysready ai-inference-manager avahi-daemon ruleengine wowplay uploadd \
          dmost rdxd ninfod service-logger amazon-alexa-adapter performer nlpmanager sportsalarm; do
-    [ -n "$(pidof "$p" 2>/dev/null)" ] && alive="$alive $p"
+    [ -n "$(oyg_pids_named "$p")" ] && alive="$alive $p"
 done
 [ -z "$alive" ] \
     && printf 'DEBLOAT|OK|0 unwanted services running\n' \
@@ -270,13 +280,22 @@ if [ -e /mnt/lg/cmn_data/admanager/cookie/ad_cookie ]; then
         && printf 'POLICY|OK|LG ad cookie emptied\n' \
         || printf 'POLICY|WARN|LG ad cookie in place\n'
 fi
+# With OYG_TOS_IDS only the listed consents are declined; the rest stay
+# as the owner left them (#16).
+tos=$(sed -n 's/^policy\.eula\.allow=//p' "$OYG_ROOT/state" 2>/dev/null)
 acc=0
 for f in /mnt/lg/cmn_data/sdp/eula-service/eula.json /mnt/lg/cache/sdp/eula-service/eula.json \
          /mnt/lg/user/sdp/eula-service/eula.json; do
     [ -r "$f" ] || continue
-    a=$(oyg_jflat <"$f" | awk -F'\t' '$1 ~ /^statusList\[[0-9]+\]\.status$/ && $2 == "A" { n++ } END { print n + 0 }')
+    a=$(oyg_jlist statusList managementTypeCode status <"$f" | awk -v ids="$tos" '
+        BEGIN { n = split(ids, x, " "); for (i = 1; i <= n; i++) w[x[i]] = 1 }
+        $2 == "A" && (n == 0 || ($1 in w)) { c++ } END { print c + 0 }')
     acc=$((acc + ${a:-0}))
 done
-[ "$acc" -eq 0 ] \
-    && printf 'POLICY|OK|0 of 18 consents accepted\n' \
-    || printf 'POLICY|FAIL|%s consent(s) still accepted\n' "$acc"
+if [ "$acc" -ne 0 ]; then
+    printf 'POLICY|FAIL|%s consent(s) still accepted\n' "$acc"
+elif [ -n "$tos" ]; then
+    printf 'POLICY|OK|0 of the chosen consents accepted (%s)\n' "$tos"
+else
+    printf 'POLICY|OK|0 of 18 consents accepted\n'
+fi

@@ -52,3 +52,67 @@ test_with_nothing_to_scan_the_known_list_is_used() {
     [ -r /proc/asound/pcm ] && skip "this machine has /proc/asound/pcm"
     assert_contains "$(mod_mic_list_capture_nodes)" "/dev/snd/pcmC0D11c"
 }
+
+# webOS 11 (#17): card 1 names its capture devices, and only one of them is
+# a microphone. Card 0's are unnamed and keep the numeric exclusions.
+_webos11_pcm() {
+    printf '%s\n' \
+        '00-00: lg115x.0 :  : playback 1' \
+        '00-10: lg115x.10 :  : capture 1' \
+        '00-11: lg115x.11 :  : capture 1' \
+        '00-12: lg115x.12 :  : capture 1' \
+        '00-13: lg115x.13 :  : capture 1' \
+        '00-14: lg115x.14 :  : capture 1' \
+        '00-15: lg115x.15 :  : capture 1' \
+        '01-00: WoV PDM Mic : WoV PDM Mic : capture 1' \
+        '01-01: SpeakerFeedback : SpeakerFeedback : capture 1' \
+        '01-02: MixerCapture : MixerCapture : capture 1' \
+        '01-03: SoundEngineCapture : SoundEngineCapture : capture 1' \
+        '01-04: BluetoothCapture : BluetoothCapture : capture 1' >"$T_TMP/pcm"
+}
+
+test_loopbacks_named_by_the_driver_are_left_alone() {
+    [ -d /dev/snd ] && skip "this machine has real sound devices"
+    _webos11_pcm
+    load_module mic
+    nodes=$(OYG_PROC_ASOUND_PCM="$T_TMP/pcm" mod_mic_list_capture_nodes | tr '\n' ' ')
+    assert_eq "$nodes" "/dev/snd/pcmC0D11c /dev/snd/pcmC0D12c /dev/snd/pcmC0D13c /dev/snd/pcmC0D15c /dev/snd/pcmC1D0c "
+}
+
+test_webos10_names_keep_the_same_microphones() {
+    [ -d /dev/snd ] && skip "this machine has real sound devices"
+    printf '%s\n' \
+        '00-07: MARS PCM : MARS PCM : playback 1' \
+        '00-10: MARS PCM : MARS PCM : capture 1' \
+        '00-11: MARS ES : MARS ES : capture 1' \
+        '00-12: MARS DSNOOP : MARS DSNOOP : capture 1' \
+        '00-13: MARS CAPTURE_TEST : MARS CAPTURE_TEST : capture 1' \
+        '00-14: MARS WOWCAST : MARS WOWCAST : capture 1' \
+        '01-00: MARS2 FARFIELD : MARS PCM : capture 1' >"$T_TMP/pcm"
+    load_module mic
+    nodes=$(OYG_PROC_ASOUND_PCM="$T_TMP/pcm" mod_mic_list_capture_nodes | tr '\n' ' ')
+    assert_eq "$nodes" "/dev/snd/pcmC0D11c /dev/snd/pcmC0D12c /dev/snd/pcmC0D13c /dev/snd/pcmC1D0c "
+}
+
+test_a_tv_with_only_loopbacks_has_no_mic() {
+    [ -d /dev/snd ] && skip "this machine has real sound devices"
+    printf '%s\n' '01-04: BluetoothCapture : BluetoothCapture : capture 1' >"$T_TMP/pcm"
+    load_module mic
+    assert_eq "$(OYG_PROC_ASOUND_PCM="$T_TMP/pcm" mod_mic_list_capture_nodes)" ""
+}
+
+test_harden_gives_back_a_loopback_an_older_version_bound() {
+    [ -d /dev/snd ] && skip "this machine has real sound devices"
+    _webos11_pcm
+    OYG_PROC_ASOUND_PCM=$T_TMP/pcm
+    export OYG_PROC_ASOUND_PCM
+    stub id 'echo 0'
+    load_module mic
+    mkdir -p "$OYG_ROOT"
+    printf '%s\n' 'mic.node.pcmC1D4c.mode.orig=660' 'mic.node.pcmC1D4c.bound=1' \
+        'mic.node.pcmC1D0c.bound=1' >"$OYG_ROOT/state"
+    out=$(mod_mic_harden 2>&1)
+    assert_contains "$out" "released /dev/snd/pcmC1D4c"
+    assert_eq "$(grep -c '^mic.node.pcmC1D4c' "$OYG_ROOT/state")" "0"
+    assert_contains "$(cat "$OYG_ROOT/state")" "mic.node.pcmC1D0c.bound=1"
+}

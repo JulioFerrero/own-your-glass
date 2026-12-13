@@ -173,8 +173,8 @@ _mod_services_query() {
 }
 
 # _mod_services_pids_for <process>
-#   Print PIDs of <process> (basename match) one per line, or empty if
-#   none. Prefers `pidof` (busybox / procps), falls back to `pgrep -x`.
+#   Print PIDs of <process> one per line, by name or executable path
+#   (oyg_pids_named), or empty if none.
 #   In dry-run, simulates the process as "running" with a fake PID
 #   until _mod_services_kill_process records it as killed in the
 #   dry-run state file.
@@ -189,15 +189,7 @@ _mod_services_pids_for() {
         printf '99999\n'
         return 0
     fi
-    if have pidof; then
-        pidof "$proc" 2>/dev/null | tr ' ' '\n' | grep -v '^$' || true
-        return 0
-    fi
-    if have pgrep; then
-        pgrep -x -- "$proc" 2>/dev/null || true
-        return 0
-    fi
-    return 0
+    oyg_pids_named "$proc"
 }
 
 # _mod_services_stop_unit <unit>

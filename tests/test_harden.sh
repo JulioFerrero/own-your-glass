@@ -92,3 +92,18 @@ test_capture_dry_run_does_not_claim_it_applied_anything() {
     assert_not_contains "$out" "chattr +i applied"
     assert_contains "$out" "would chattr +i"
 }
+
+# /tmp is writable by every app: a symlink at /tmp/capture.rgb must not turn
+# the root chmod / chattr onto the file it points to.
+test_capture_harden_leaves_a_symlink_alone() {
+    in_container || skip "needs a throwaway container"
+    printf 'keep' >"$T_TMP/target" && chmod 644 "$T_TMP/target"
+    rm -f /tmp/capture.rgb && ln -s "$T_TMP/target" /tmp/capture.rgb
+    stub chattr
+    load_module capture
+    out=$(mod_capture_harden 2>&1)
+    rm -f /tmp/capture.rgb
+    assert_eq "$(file_mode "$T_TMP/target")" "644"
+    assert_not_contains "$(calls)" "chattr"
+    assert_contains "$out" "is a symlink"
+}

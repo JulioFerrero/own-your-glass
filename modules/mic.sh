@@ -7,7 +7,10 @@ OYG_MOD_MIC=1
 # so open() gets ENXIO and arecord yields 0 bytes; nodes are enumerated
 # dynamically (walk /dev/snd + cross-check /proc/asound/pcm).
 # Playback & loopback nodes (NEVER touched): pcmC0D0p … pcmC0D7p,
-# pcmC0D10c (BT audio source / A2DP), pcmC0D14c (WOWCAST soundbar loopback).
+# pcmC0D10c (BT audio source / A2DP), pcmC0D14c (WOWCAST soundbar loopback),
+# and any capture device whose name says it carries the TV's own sound, not
+# the room: webOS 11 names them on card 1 (SpeakerFeedback, MixerCapture,
+# SoundEngineCapture, BluetoothCapture; #17). See MIC_LOOPBACK_NAMES.
 # Details, verification history and findings: docs/FINDINGS.md (F8, F38a)
 
 # State keys (per node):
@@ -30,6 +33,45 @@ OYG_MOD_MIC=1
 #        nothing.
 MIC_NONE="mic: no built-in microphone (no capture device; the remote's mic is the voice module's)"
 
+# Capture devices whose /proc/asound/pcm name matches this (any case) carry
+# the TV's own audio: binding one silences Bluetooth headphones or the
+# soundbar (#1, #17). Device names come from the driver: webOS 11 card 1
+# has SpeakerFeedback, MixerCapture, SoundEngineCapture, BluetoothCapture
+# next to the "WoV PDM Mic"; webOS 10 calls the soundbar one MARS WOWCAST.
+MIC_LOOPBACK_NAMES='feedback|mixer|soundengine|bluetooth|wowcast|loopback'
+
+# _mod_mic_pcm_scan <mic|loop> — from /proc/asound/pcm, the capture nodes
+# that are microphones (mic) or that carry the TV's own audio (loop).
+_mod_mic_pcm_scan() {
+    [ -n "$_pcm_src" ] || return 0
+    awk -F': ' -v want="$1" -v loop="$MIC_LOOPBACK_NAMES" '
+        /^ *[0-9]+-[0-9]+:/ {
+            split($1, hd, "-");
+            card = hd[1] + 0; dev  = hd[2] + 0;
+            rest = $0; sub(/^[^:]*:[^:]*: /, "", rest);
+            if (rest !~ /capture/) next;
+            # Internal SoC audio loopback capture endpoints, by number:
+            # - card 0 dev 10 (hw:0,10): Bluetooth audio source (btaudiosrc)
+            # - card 0 dev 14 (hw:0,14): WOWCAST wireless soundbar loopback
+            # and by name, where the driver gives one ($2 id, $3 name).
+            is_loop = (card == 0 && (dev == 10 || dev == 14)) \
+                || tolower($2 " " $3) ~ loop;
+            if ((want == "loop") == is_loop) printf "/dev/snd/pcmC%dD%dc\n", card, dev;
+        }
+    ' "$_pcm_src" 2>/dev/null
+}
+
+# _mod_mic_pcm_src — set _pcm_src to the /proc/asound/pcm to read, or "".
+_mod_mic_pcm_src() {
+    if [ -n "${OYG_PROC_ASOUND_PCM:-}" ] && [ -r "$OYG_PROC_ASOUND_PCM" ]; then
+        _pcm_src=$OYG_PROC_ASOUND_PCM
+    elif [ -r /proc/asound/pcm ]; then
+        _pcm_src=/proc/asound/pcm
+    else
+        _pcm_src=
+    fi
+}
+
 mod_mic_list_capture_nodes() {
     # Both sources are kept in variables, not files: status calls this too
     # and must not write.
@@ -47,33 +89,26 @@ mod_mic_list_capture_nodes() {
     # card+device numbers we can map to a node path. The numeric field
     # is zero-padded ("00-10") but /dev/snd uses the unpadded form
     # ("pcmC0D10c"), so we strip leading zeros before composing the path.
-    if [ -n "${OYG_PROC_ASOUND_PCM:-}" ] && [ -r "$OYG_PROC_ASOUND_PCM" ]; then
-        _pcm_src=$OYG_PROC_ASOUND_PCM
-    elif [ -r /proc/asound/pcm ]; then
-        _pcm_src=/proc/asound/pcm
-    else
-        _pcm_src=
-    fi
-    _mic_proc=
-    if [ -n "$_pcm_src" ]; then
-        _mic_proc=$(awk -F': ' '
-            /^ *[0-9]+-[0-9]+:/ {
-                split($1, hd, "-");
-                card = hd[1] + 0; dev  = hd[2] + 0;
-                # Exclude internal SoC audio loopback capture endpoints:
-                # - card 0 dev 10 (hw:0,10): Bluetooth audio source (btaudiosrc)
-                # - card 0 dev 14 (hw:0,14): WOWCAST wireless soundbar loopback
-                if (card == 0 && (dev == 10 || dev == 14)) next;
-                rest = $0; sub(/^[^:]*:[^:]*: /, "", rest);
-                if (rest ~ /capture/) printf "/dev/snd/pcmC%dD%dc\n", card, dev;
-            }
-        ' "$_pcm_src" 2>/dev/null)
-    fi
+    _mod_mic_pcm_src
+    _mic_proc=$(_mod_mic_pcm_scan mic)
+    # Loopbacks are never listed, also when /dev/snd is the only source left.
+    _mic_loop=$(_mod_mic_pcm_scan loop)
 
     # Cross-check: keep a node only if it appears in BOTH sources.
     # If one source is empty (e.g. dev box with no /dev/snd), use the
     # other source alone. If both are empty but there was something to
     # scan, the TV has no built-in mic: print nothing.
+    if [ -n "$_mic_loop" ] && [ -n "$_mic_devs" ]; then
+        _mic_keep=
+        for n in $_mic_devs; do
+            case " $(printf '%s' "$_mic_loop" | tr '\n' ' ') " in
+                *" $n "*) ;;
+                *) _mic_keep="$_mic_keep $n" ;;
+            esac
+        done
+        _mic_devs=$(printf '%s\n' $_mic_keep)
+        [ -n "$_mic_keep" ] || _mic_devs=
+    fi
     if [ -n "$_mic_devs" ] && [ -n "$_mic_proc" ]; then
         # Both: intersection, dynamic wins. Node paths have no spaces.
         for n in $_mic_devs; do
@@ -247,7 +282,65 @@ mod_mic_harden() {
         state_put "mic.applied" "1"
     fi
 
+    # Loopbacks an older version bound (it took every capture device but
+    # two): give them back now, not at the next restart (#17).
+    _mod_mic_pcm_src
+    for n in $(_mod_mic_pcm_scan loop); do
+        base=$(basename "$n")
+        [ -n "$(state_get "mic.node.${base}.bound")$(state_get "mic.node.${base}.mode.orig")" ] || continue
+        _mod_mic_release "$n" || rc=1
+        if [ "$OYG_DRY_RUN" = "1" ]; then
+            ok "mic: would release $n — it carries the TV's own sound, not the room"
+        elif [ "$(mod_mic_is_bound "$n")" != "1" ]; then
+            ok "mic: released $n — it carries the TV's own sound, not the room"
+        fi
+    done
+
     return $rc
+}
+
+# _mod_mic_release <node> — undo our bind and chmod on <node> and drop its
+# state. Returns 1 when umount or chmod failed. A node still bound keeps
+# its state for the next try.
+_mod_mic_release() {
+    n=$1
+    base=$(basename "$n")
+    _rel_rc=0
+    bound=$(state_get "mic.node.${base}.bound")
+    orig=$(state_get "mic.node.${base}.mode.orig")
+
+    if [ "$bound" = "1" ]; then
+        # Verify it is OURS — i.e. we recorded binding it. The
+        # /proc/self/mounts check is belt-and-braces; we never
+        # umount something we didn't mount.
+        if mod_mic_is_bound "$n" | grep -q '^1$'; then
+            if run umount "$n" 2>/dev/null; then
+                ok "mic: umounted $n"
+            else
+                warn "mic: could not umount $n — manual cleanup required"
+                _rel_rc=1
+            fi
+        else
+            ok "mic: $n already unbound"
+        fi
+    fi
+    # Still bound: a chmod now would land on /dev/null. Keep the state
+    # for the next restore.
+    if [ "$OYG_DRY_RUN" != "1" ] && [ "$(mod_mic_is_bound "$n")" = "1" ]; then
+        return $_rel_rc
+    fi
+    state_drop "mic.node.${base}.bound"
+
+    if [ -n "$orig" ] && [ "$orig" != "0" ] && [ -e "$n" ]; then
+        if oyg_chmod_back "$n" "$orig"; then
+            ok "mic: $n mode is $orig"
+        else
+            warn "mic: could not restore mode on $n to $orig"
+            _rel_rc=1
+        fi
+    fi
+    state_drop "mic.node.${base}.mode.orig"
+    return $_rel_rc
 }
 
 mod_mic_restore() {
@@ -262,41 +355,7 @@ mod_mic_restore() {
     rc=0
 
     for n in $nodes; do
-        base=$(basename "$n")
-        bound=$(state_get "mic.node.${base}.bound")
-        orig=$(state_get "mic.node.${base}.mode.orig")
-
-        if [ "$bound" = "1" ]; then
-            # Verify it is OURS — i.e. we recorded binding it. The
-            # /proc/self/mounts check is belt-and-braces; we never
-            # umount something we didn't mount.
-            if mod_mic_is_bound "$n" | grep -q '^1$'; then
-                if run umount "$n" 2>/dev/null; then
-                    ok "mic: umounted $n"
-                else
-                    warn "mic: could not umount $n — manual cleanup required"
-                    rc=1
-                fi
-            else
-                ok "mic: $n already unbound"
-            fi
-        fi
-        # Still bound: a chmod now would land on /dev/null. Keep the state
-        # for the next restore.
-        if [ "$OYG_DRY_RUN" != "1" ] && [ "$(mod_mic_is_bound "$n")" = "1" ]; then
-            continue
-        fi
-        state_drop "mic.node.${base}.bound"
-
-        if [ -n "$orig" ] && [ "$orig" != "0" ] && [ -e "$n" ]; then
-            if oyg_chmod_back "$n" "$orig"; then
-                ok "mic: $n mode is $orig"
-            else
-                warn "mic: could not restore mode on $n to $orig"
-                rc=1
-            fi
-        fi
-        state_drop "mic.node.${base}.mode.orig"
+        _mod_mic_release "$n" || rc=1
     done
 
     # Also tolerate old amixer state keys from previous installs. The old

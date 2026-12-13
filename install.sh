@@ -38,6 +38,25 @@ require_supported() {
     exit 1
 }
 
+# other_oyg_present — true when the other project named Own Your Glass
+# (github.com/fivefold3/own-your-glass, app org.ownyourglass.app) is on this
+# TV. It is a separate toolkit that installs to the same folder, keeps a
+# state folder where this one keeps a state file, and has its own boot hook:
+# the two would overwrite each other's state, backups and logs.
+OYG_OTHER_APP=${OYG_OTHER_APP:-/media/developer/apps/usr/palm/applications/org.ownyourglass.app}
+other_oyg_present() {
+    [ -e "$INITD/own-your-glass" ] || [ -d "$OYG_DST/toolkit" ] || [ -d "$OYG_DST/state" ] \
+        || [ -d "$OYG_OTHER_APP" ]
+}
+
+require_no_other_oyg() {
+    other_oyg_present || return 0
+    err "the other \"Own Your Glass\" (org.ownyourglass.app, github.com/fivefold3/own-your-glass) is on this TV"
+    err "it is a different toolkit that uses the same folder, $OYG_DST — not installing over it"
+    err "undo and uninstall it from its own app first, then run this again"
+    exit 1
+}
+
 require_dst_writable() {
     if ! mkdir -p "$OYG_DST" 2>/dev/null; then
         err "cannot create $OYG_DST (is /var writable?)"
@@ -99,8 +118,10 @@ install_watcher_templates() {
 #!/bin/sh
 # watch-capture.sh — re-tighten /tmp/capture.rgb every loop.
 # Re-applies the mode because the OLED depletion writer re-creates the file.
+# A regular file only: every app can write to /tmp, and a symlink left at
+# this name would make this root loop chmod whatever it points to.
 while :; do
-    if [ -e /tmp/capture.rgb ]; then
+    if [ -f /tmp/capture.rgb ] && [ ! -L /tmp/capture.rgb ]; then
         chmod 000 /tmp/capture.rgb 2>/dev/null || chmod 0600 /tmp/capture.rgb 2>/dev/null
     fi
     sleep 3
@@ -439,6 +460,7 @@ migrate_wanted() {
 main() {
     require_root
     require_supported
+    require_no_other_oyg
     require_dst_writable
     install_files
     migrate_wanted

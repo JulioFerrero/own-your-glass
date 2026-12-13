@@ -174,6 +174,33 @@ oyg_nap() {
     sleep "$1" 2>/dev/null || sleep 1
 }
 
+# oyg_pids_named <name> — pids of the running program <name>, one per line:
+# what pidof (or pgrep -x) finds, plus every process whose executable is
+# called <name>. The kernel keeps only the first 15 characters of a process
+# name, and the pidof on some firmware compares nothing else, so it never
+# finds voiceinput_hidraw and the other long names (webOS 11, #14). The path
+# in /proc/<pid>/exe is never cut. OYG_PROC lets the tests fake /proc.
+OYG_PROC=${OYG_PROC:-/proc}
+oyg_pids_named() {
+    [ -n "$1" ] || return 0
+    {
+        if have pidof; then
+            pidof "$1" 2>/dev/null | tr ' ' '\n'
+        elif have pgrep; then
+            pgrep -x -- "$1" 2>/dev/null
+        fi
+        # One ls for every process: "... /proc/<pid>/exe -> /usr/sbin/<name>".
+        ls -l "$OYG_PROC"/[0-9]*/exe 2>/dev/null | awk -v n="$1" '{
+            for (i = 2; i < NF; i++) if ($i == "->") {
+                t = $(i + 1); sub(/.*\//, "", t)
+                if (t == n) { p = $(i - 1); sub(/\/exe$/, "", p); sub(/.*\//, "", p); print p }
+                break
+            }
+        }'
+    } | grep -E '^[0-9]+$' | sort -n -u
+    return 0
+}
+
 # oyg_pids_matching <text> — pids whose command line contains <text>, like
 # pgrep -f, which some BusyBox builds leave out.
 oyg_pids_matching() {

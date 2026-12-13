@@ -115,3 +115,73 @@ test_boot_hook_skips_services_this_tv_does_not_have() {
     assert_not_contains "$(cat "$T_TMP/dst/boot.log")" "could not stop objectdetection"
     assert_contains "$(cat "$T_TMP/dst/boot.log")" "services: stopped contentminer.service"
 }
+
+# The other project named Own Your Glass (fivefold3/own-your-glass) installs
+# to the same folder. Installing over it, or uninstalling with rm -rf, would
+# wreck its state and backups.
+_install_next_to_other_oyg() {
+    PATH=$T_STUBS:$T_BIN
+    stub id 'echo 0'
+    stub node
+    OYG_OTHER_APP=$T_TMP/no-app
+    export OYG_OTHER_APP
+    OYG_DST=$T_TMP/dst INITD=$T_TMP/initd OYG_FORCE_UNSUPPORTED=1 \
+        sh "$OYG_SRC/install.sh" >"$T_TMP/install.out" 2>&1
+}
+
+test_install_refuses_next_to_the_other_toolkits_boot_hook() {
+    mkdir -p "$T_TMP/initd"
+    : >"$T_TMP/initd/own-your-glass"
+    _install_next_to_other_oyg && fail "install went ahead: $(cat "$T_TMP/install.out")"
+    assert_contains "$(cat "$T_TMP/install.out")" "fivefold3/own-your-glass"
+    [ -e "$T_TMP/dst/oyg" ] && fail "install copied files anyway"
+    [ -e "$T_TMP/initd/oyg" ] && fail "install wrote its boot hook anyway"
+    return 0
+}
+
+test_install_refuses_over_the_other_toolkits_state_folder() {
+    mkdir -p "$T_TMP/dst/state/policy"
+    _install_next_to_other_oyg && fail "install went ahead"
+    [ -e "$T_TMP/dst/oyg" ] && fail "install copied files anyway"
+    return 0
+}
+
+test_install_refuses_when_only_the_other_app_is_installed() {
+    mkdir -p "$T_TMP/app"
+    OYG_OTHER_APP=$T_TMP/app
+    PATH=$T_STUBS:$T_BIN
+    stub id 'echo 0'
+    stub node
+    OYG_DST=$T_TMP/dst INITD=$T_TMP/initd OYG_FORCE_UNSUPPORTED=1 OYG_OTHER_APP=$T_TMP/app \
+        sh "$OYG_SRC/install.sh" >"$T_TMP/install.out" 2>&1 && fail "install went ahead"
+    return 0
+}
+
+test_uninstall_keeps_a_folder_the_other_toolkit_uses() {
+    _install
+    mkdir -p "$T_TMP/dst/toolkit"
+    : >"$T_TMP/dst/toolkit/oyg"
+    printf '#!/bin/sh\nexit 0\n' >"$T_TMP/dst/oyg"
+    OYG_DST=$T_TMP/dst INIT_HOOK=$T_TMP/initd/oyg OYG_OTHER_APP=$T_TMP/no-app \
+        sh "$OYG_SRC/uninstall.sh" >"$T_TMP/uninstall.out" 2>&1
+    [ -e "$T_TMP/dst/toolkit/oyg" ] || fail "uninstall removed the other toolkit: $(cat "$T_TMP/uninstall.out")"
+    [ -e "$T_TMP/initd/oyg" ] && fail "uninstall left its boot hook"
+    assert_contains "$(cat "$T_TMP/uninstall.out")" "the folder is kept"
+}
+
+test_capture_watcher_leaves_a_symlink_alone() {
+    in_container || skip "needs a throwaway container"
+    _install
+    printf 'keep' >"$T_TMP/target" && chmod 644 "$T_TMP/target"
+    rm -f /tmp/capture.rgb && ln -s "$T_TMP/target" /tmp/capture.rgb
+    sh "$T_TMP/dst/watch-capture.sh" & w=$!
+    sleep 1; kill "$w" 2>/dev/null; wait "$w" 2>/dev/null
+    rm -f /tmp/capture.rgb
+    assert_eq "$(file_mode "$T_TMP/target")" "644"
+    # A real capture file is still tightened.
+    printf 'rgb' >/tmp/capture.rgb && chmod 644 /tmp/capture.rgb
+    sh "$T_TMP/dst/watch-capture.sh" & w=$!
+    sleep 1; kill "$w" 2>/dev/null; wait "$w" 2>/dev/null
+    assert_eq "$(file_mode /tmp/capture.rgb)" "0"
+    rm -f /tmp/capture.rgb
+}

@@ -287,6 +287,42 @@ _policy_sdx_count_a() {
     oyg_jflat <"$1" | awk -F'\t' '$1 ~ /^statusList\[[0-9]+\]\.status$/ && $2 == "A" { n++ } END { print n + 0 }'
 }
 
+# _policy_tos_ids — the consent ids to decline, space-separated; empty
+#   means all of them. OYG_TOS_IDS when it is set (set but empty = all
+#   again), else the list the last harden recorded: the boot hook runs
+#   without OYG_TOS_IDS, and used to decline at the next boot exactly what
+#   the list was meant to keep (#16). Ids are letters, digits, . _ - only:
+#   they go into sed patterns.
+_policy_tos_ids() {
+    if [ "${OYG_TOS_IDS+set}" = set ]; then
+        _t_ids=$OYG_TOS_IDS
+    else
+        _t_ids=$(state_get "policy.eula.allow" 2>/dev/null)
+    fi
+    _t_out=
+    set -f
+    for _t_id in $_t_ids; do
+        case $_t_id in
+            *[!A-Za-z0-9_.-]*) warn "policy: ignoring consent id '$_t_id' (letters, digits, . _ - only)" ;;
+            *) _t_out="${_t_out:+$_t_out }$_t_id" ;;
+        esac
+    done
+    set +f
+    printf '%s' "$_t_out"
+}
+
+# _policy_sdx_count_a_for <file> <ids>
+#   Like _policy_sdx_count_a, counting only the entries whose
+#   managementTypeCode is one of <ids> (all entries when <ids> is empty).
+_policy_sdx_count_a_for() {
+    [ -n "$2" ] || { _policy_sdx_count_a "$1"; return 0; }
+    [ -r "$1" ] || { printf '0\n'; return 0; }
+    _policy_sdx_status_dump "$1" | awk -v ids="$2" '
+        BEGIN { n = split(ids, a, " "); for (i = 1; i <= n; i++) w[a[i]] = 1 }
+        $2 == "A" && ($1 in w) { c++ }
+        END { print c + 0 }'
+}
+
 # _policy_sdx_count_entries <file>
 #   Print the number of statusList entries in <file> (0 if it does not
 #   parse). The harden sanity check compares the live store with its backup.
@@ -296,10 +332,13 @@ _policy_sdx_count_entries() {
         END { n = 0; for (k in s) n++; print n }'
 }
 
-# _policy_sdx_decline_all <file>
+# _policy_sdx_decline_all <file> [<backup>] [<ids>]
 #   Rewrite every statusList[].status "A" to "D" and change nothing else:
 #   LG uses the "status" key only inside statusList, and a file where it
-#   appears anywhere else is refused. Temp file + mv, the original mode kept.
+#   appears anywhere else is refused. With <ids>, only the entries whose
+#   managementTypeCode is one of them (in either key order, within one
+#   entry: an entry has no nested braces). Temp file + mv, the original
+#   mode kept.
 _policy_sdx_decline_all() {
     f=$1
     [ -r "$f" ] || return 1
@@ -311,12 +350,27 @@ _policy_sdx_decline_all() {
         return 1
     }
     tmp=$(mktemp 2>/dev/null) || return 1
-    if sed 's/"status"[[:space:]]*:[[:space:]]*"A"/"status": "D"/g' "$f" >"$tmp" 2>/dev/null \
+    script=$(mktemp 2>/dev/null) || { rm -f "$tmp"; return 1; }
+    if [ -z "${3:-}" ]; then
+        printf '%s\n' 's/"status"[[:space:]]*:[[:space:]]*"A"/"status": "D"/g' >"$script"
+    else
+        set -f
+        for id in $3; do
+            id=$(printf '%s' "$id" | sed 's/\./\\./g')
+            code="\"managementTypeCode\"[[:space:]]*:[[:space:]]*\"$id\""
+            st='"status"[[:space:]]*:[[:space:]]*'
+            printf 's/\\(%s[^}]*%s\\)"A"/\\1"D"/g\n' "$code" "$st"
+            printf 's/\\(%s\\)"A"\\([^}]*%s\\)/\\1"D"\\2/g\n' "$st" "$code"
+        done >"$script"
+        set +f
+    fi
+    if sed -f "$script" "$f" >"$tmp" 2>/dev/null \
         && oyg_mode_like "$f" "$tmp" "$orig" \
         && mv "$tmp" "$f" 2>/dev/null; then
+        rm -f "$script" 2>/dev/null
         return 0
     fi
-    rm -f "$tmp" 2>/dev/null
+    rm -f "$tmp" "$script" 2>/dev/null
     return 1
 }
 
@@ -344,6 +398,11 @@ _policy_sdx_backup_path() {
 mod_policy_harden() {
     require_root
     ensure_dirs
+
+    # The consent ids to decline (empty = all), kept in state for the
+    # boot hook, which runs without OYG_TOS_IDS. Jobs B and C both use it.
+    tos_ids=$(_policy_tos_ids)
+    state_put "policy.eula.allow" "$tos_ids"
 
     # -----------------------------------------------------------------
     # Job A — touch the webOSbrew update-blocker flag (idempotent).
@@ -438,10 +497,9 @@ mod_policy_harden() {
         return 1
     }
 
-    if [ -n "${OYG_TOS_IDS:-}" ]; then
+    if [ -n "$tos_ids" ]; then
         # Allow-list: decline ONLY the named ids.
-        allow=$OYG_TOS_IDS
-        state_put "policy.eula.allow" "$allow"
+        allow=$tos_ids
         ok "policy: allow-list active — declining only: $allow"
         if [ "$OYG_DRY_RUN" = "1" ]; then
             printf 'DRY-RUN: would rewrite per-id sed for: %s\n' "$allow"
@@ -471,7 +529,6 @@ mod_policy_harden() {
         fi
     else
         # Default: decline ALL.
-        state_put "policy.eula.allow" ""
         if [ "$OYG_DRY_RUN" = "1" ]; then
             printf 'DRY-RUN: sed -e s/"accepted":true/"accepted":false/g %s > %s ; mv %s %s\n' \
                 "$POLICY_EULA" "$tmp" "$tmp" "$POLICY_EULA"
@@ -492,18 +549,21 @@ mod_policy_harden() {
     if [ "$OYG_DRY_RUN" = "1" ]; then
         # In dry-run we DO NOT mutate the file, so the AFTER count
         # would equal the BEFORE count. Report the planned effect
-        # instead and skip the on-disk sanity check.
+        # instead and skip the on-disk sanity check. No return here:
+        # the dry run goes on to show Jobs C to F (#16).
         rm -f "$tmp"
-        if [ -n "${OYG_TOS_IDS:-}" ]; then
-            n=$(printf '%s\n' "$OYG_TOS_IDS" | wc -w | tr -d ' ')
-            ok "policy: would decline $n allow-listed entr(y/ies) (before=$before)"
+        if [ -n "$tos_ids" ]; then
+            n=0
+            for id in $tos_ids; do
+                c=$(grep -o "\"id\":\"$id\",\"accepted\":true" "$POLICY_EULA" 2>/dev/null | wc -l | tr -d ' ')
+                n=$((n + c))
+            done
+            ok "policy: would decline $n accepted entr(y/ies) among $tos_ids (accepted in all: $before)"
         else
             ok "policy: would decline $before accepted entr(y/ies) (all)"
         fi
         state_put "policy.eula.flipped" "$before"
-        state_put "policy.applied" "1"
-        return 0
-    fi
+    else
 
     after=$(_policy_eula_count_accepted "$POLICY_EULA")
     flipped=$((before - after))
@@ -533,6 +593,7 @@ mod_policy_harden() {
     fi
 
     ok "policy: rewrote $POLICY_EULA — flipped $flipped entr(y/ies) (before=$before after=$after)"
+    fi  # close the dry-run `if ... else`
     fi  # close `if [ ! -e "$POLICY_EULA" ] ... else ...`
 
     # -----------------------------------------------------------------
@@ -580,13 +641,16 @@ mod_policy_harden() {
             ok "policy: sdx store $sdx_bn — backup already present at $sdx_bak (preserved)"
         fi
 
-        # 2. BEFORE state.
-        sdx_before=$(_policy_sdx_count_a "$sdx_store_path")
+        # 2. BEFORE state: the accepted entries we are to decline (only
+        #    the OYG_TOS_IDS ones when it is set; the rest stay as they are).
+        sdx_before=$(_policy_sdx_count_a_for "$sdx_store_path" "$tos_ids")
         state_put "$sdx_key_prefix.last.before" "$sdx_before"
+        sdx_only=""
+        [ -n "$tos_ids" ] && sdx_only=" among $tos_ids"
 
         # 3. Rewrite. Skip if nothing to flip.
         if [ "$sdx_before" = "0" ]; then
-            ok "policy: sdx store $sdx_bn — already fully declined (before=0)"
+            ok "policy: sdx store $sdx_bn — already fully declined$sdx_only (before=0)"
             state_put "$sdx_key_prefix.last.after" "0"
             state_put "$sdx_key_prefix.applied"    "1"
             continue
@@ -595,13 +659,13 @@ mod_policy_harden() {
         if [ "$OYG_DRY_RUN" = "1" ]; then
             printf 'DRY-RUN: rewrite %s (A→D for %s entries)\n' \
                 "$sdx_store_path" "$sdx_before"
-            ok "policy: sdx store $sdx_bn — would flip $sdx_before entr(y/ies) (A→D)"
+            ok "policy: sdx store $sdx_bn — would flip $sdx_before entr(y/ies)$sdx_only (A→D)"
             state_put "$sdx_key_prefix.last.after" "0"
             state_put "$sdx_key_prefix.applied"    "1"
             continue
         fi
 
-        if ! _policy_sdx_decline_all "$sdx_store_path" "$sdx_bak"; then
+        if ! _policy_sdx_decline_all "$sdx_store_path" "$sdx_bak" "$tos_ids"; then
             warn "policy: sdx store $sdx_bn — rewrite failed (unexpected shape, or not writable)"
             sdx_store_fail=$((sdx_store_fail + 1))
             state_put "$sdx_key_prefix.last.after" "$sdx_before"
@@ -609,7 +673,7 @@ mod_policy_harden() {
         fi
 
         # 4. AFTER state + JSON sanity.
-        sdx_after=$(_policy_sdx_count_a "$sdx_store_path")
+        sdx_after=$(_policy_sdx_count_a_for "$sdx_store_path" "$tos_ids")
         state_put "$sdx_key_prefix.last.after" "$sdx_after"
 
         # JSON sanity: the file must still parse and contain the same
@@ -632,7 +696,7 @@ mod_policy_harden() {
             warn "policy: sdx store $sdx_bn — still has $sdx_after Accepted entries after rewrite (eula-service may have raced us)"
             sdx_store_fail=$((sdx_store_fail + 1))
         else
-            ok "policy: sdx store $sdx_bn — flipped $sdx_before entr(y/ies) (A→D, after=$sdx_after)"
+            ok "policy: sdx store $sdx_bn — flipped $sdx_before entr(y/ies)$sdx_only (A→D, after=$sdx_after)"
         fi
         state_put "$sdx_key_prefix.applied" "1"
     done
@@ -920,8 +984,11 @@ mod_policy_status() {
             print_status FAIL "policy/sdx.$sdx_bn: $sdx_store_path exists but is not parseable as JSON"
             continue
         fi
-        # Build a compact "<code>=<status> ..." summary and flag any A.
+        # Build a compact "<code>=<status> ..." summary and flag any A,
+        # except the ones an OYG_TOS_IDS list chose to keep.
+        sdx_allow=$(state_get "policy.eula.allow")
         bad_entries=""
+        kept=""
         summary=""
         while IFS= read -r line; do
             [ -z "$line" ] && continue
@@ -929,15 +996,21 @@ mod_policy_status() {
             status=$(printf '%s' "$line" | awk '{print $2}')
             summary="$summary $code=$status"
             if [ "$status" = "A" ]; then
-                bad_entries="$bad_entries $code"
+                case " $sdx_allow " in
+                    "  " | *" $code "*) bad_entries="$bad_entries $code" ;;
+                    *) kept="$kept $code" ;;
+                esac
             fi
         done <<EOF
 $dump
 EOF
         summary=$(trim "$summary")
         bad_entries=$(trim "$bad_entries")
+        kept=$(trim "$kept")
         if [ -n "$bad_entries" ]; then
             print_status FAIL "policy/sdx.$sdx_bn: still Accepted:$bad_entries ($summary)"
+        elif [ -n "$kept" ]; then
+            print_status OK "policy/sdx.$sdx_bn:$summary (kept accepted, not in OYG_TOS_IDS: $kept)"
         else
             print_status OK "policy/sdx.$sdx_bn:$summary"
         fi

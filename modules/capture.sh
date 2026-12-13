@@ -6,7 +6,14 @@ OYG_MOD_CAPTURE=1
 # chattr +i → chmod 000/0600 + re-asserting watcher → bind-mount /dev/null
 # over vtCaptureTestSuite (F10, F14e). Details: docs/FINDINGS.md (F9, F19, F10, F14e)
 
-CAPTURE_PATH=/tmp/capture.rgb
+CAPTURE_PATH=${CAPTURE_PATH:-/tmp/capture.rgb}
+
+# _capture_is_file — true when $CAPTURE_PATH is a regular file, not a
+# symlink. /tmp is writable by every app: a symlink planted at that name
+# would turn our root chmod and chattr onto whatever it points to.
+_capture_is_file() {
+    [ -f "$CAPTURE_PATH" ] && [ ! -L "$CAPTURE_PATH" ]
+}
 VTCAP_BIN=/usr/bin/vtCaptureTestSuite
 WATCH_SCRIPT_DST="$OYG_ROOT/watch-capture.sh"
 
@@ -58,7 +65,11 @@ mod_capture_harden() {
         state_put "capture.file.missing_at_harden" "1"
     fi
 
-    if [ -e "$CAPTURE_PATH" ] && have chattr; then
+    if [ -L "$CAPTURE_PATH" ]; then
+        warn "capture: $CAPTURE_PATH is a symlink, not LG's capture file — left alone"
+    fi
+
+    if _capture_is_file && have chattr; then
         if run chattr +i "$CAPTURE_PATH" 2>/dev/null; then
             strategy="chattr-immutable"
             if [ "$OYG_DRY_RUN" = "1" ]; then
@@ -72,7 +83,7 @@ mod_capture_harden() {
     fi
 
     if [ "$strategy" != "chattr-immutable" ]; then
-        if [ -e "$CAPTURE_PATH" ]; then
+        if _capture_is_file; then
             current=$(stat -c '%a' "$CAPTURE_PATH" 2>/dev/null || stat -f '%Lp' "$CAPTURE_PATH" 2>/dev/null || echo unknown)
             # Once, and never our own 000 (a second harden in the same boot
             # would see it).
@@ -155,10 +166,10 @@ mod_capture_restore() {
     # Versions before 0.8.12 could record the toolkit's own 000; the writer
     # creates the file 0644 (seen after a stock boot, 2026-10-26).
     case "$orig" in 0|00|000|0000) orig=644 ;; esac
-    if [ -n "$orig" ] && [ "$orig" != "unknown" ] && [ -e "$CAPTURE_PATH" ]; then
+    if [ -n "$orig" ] && [ "$orig" != "unknown" ] && _capture_is_file; then
         run chmod "$orig" "$CAPTURE_PATH" 2>/dev/null && ok "capture: $CAPTURE_PATH mode restored to $orig"
     fi
-    if [ "$strategy" = "chattr-immutable" ] && [ -e "$CAPTURE_PATH" ] && have chattr; then
+    if [ "$strategy" = "chattr-immutable" ] && _capture_is_file && have chattr; then
         chattr -i "$CAPTURE_PATH" 2>/dev/null && ok "capture: immutable flag cleared"
     fi
     vtor=$(state_get "capture.vtcap.mode.orig")
@@ -205,7 +216,9 @@ mod_capture_status() {
         return
     fi
 
-    if [ "$strategy" = "chattr-immutable" ] && [ -e "$CAPTURE_PATH" ]; then
+    if [ -L "$CAPTURE_PATH" ]; then
+        print_status FAIL "capture: $CAPTURE_PATH is a symlink, not LG's capture file — left alone; something on the TV put it there"
+    elif [ "$strategy" = "chattr-immutable" ] && [ -e "$CAPTURE_PATH" ]; then
         if lsattr "$CAPTURE_PATH" 2>/dev/null | awk '{print $1}' | grep -q 'i'; then
             print_status OK "capture: $CAPTURE_PATH is immutable (chattr +i)"
         else

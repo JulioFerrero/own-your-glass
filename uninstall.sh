@@ -63,7 +63,23 @@ remove_init_hook() {
     fi
 }
 
+# other_oyg_present — true when the other project named Own Your Glass
+# (github.com/fivefold3/own-your-glass, app org.ownyourglass.app) is on this
+# TV. It is a separate toolkit that installs to the same folder, keeps a
+# state folder where this one keeps a state file, and has its own boot hook:
+# the two would overwrite each other's state, backups and logs.
+OYG_OTHER_APP=${OYG_OTHER_APP:-/media/developer/apps/usr/palm/applications/org.ownyourglass.app}
+other_oyg_present() {
+    [ -e "${INIT_HOOK%/*}/own-your-glass" ] || [ -d "$OYG_DST/toolkit" ] || [ -d "$OYG_DST/state" ] \
+        || [ -d "$OYG_OTHER_APP" ]
+}
+
 remove_tool_tree() {
+    if other_oyg_present; then
+        warn "the other \"Own Your Glass\" (org.ownyourglass.app) uses $OYG_DST too — the folder is kept"
+        warn "this toolkit's boot hook is gone and its changes are undone; its files stay until you remove that app"
+        return 0
+    fi
     log "removing $OYG_DST"
     if [ -d "$OYG_DST" ]; then
         rm -rf "$OYG_DST" || warn "could not fully remove $OYG_DST"
