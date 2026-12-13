@@ -22,8 +22,6 @@ APPID=org.ownyourglass.control
 APPS=/media/developer/apps/usr/palm/applications
 ROOT=/var/lib/own-your-glass
 WORK=/tmp/oyg-on-tv
-LOGS=${OYG_TV_LOGS:-$(mktemp -d "${TMPDIR:-/tmp}/oyg-on-tv.XXXXXX")}
-mkdir -p "$LOGS" || exit 1
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'on-tv: %s\n' "$*" >&2; exit 1; }
@@ -51,10 +49,18 @@ guard() {
 backed=""
 backup() {
     [ -z "$backed" ] || return 0
-    tv "tar czf - $ROOT /var/lib/webosbrew/init.d 2>/dev/null" >"$LOGS/backup.tgz"
-    [ -s "$LOGS/backup.tgz" ] || die "could not back up $ROOT"
+    tv 'cd / && p=$(ls -d '"${ROOT#/}"' var/lib/webosbrew/init.d 2>/dev/null); [ -z "$p" ] || tar czf - $p' \
+        >"$LOGS/backup.tgz"
+    rc=$?
+    [ "$rc" = "0" ] || die "could not back up $ROOT (ssh exit $rc)"
+    if [ ! -s "$LOGS/backup.tgz" ]; then
+        say "backup: nothing on the TV to back up yet"
+    elif tar tzf "$LOGS/backup.tgz" >/dev/null 2>&1; then
+        say "backup: $LOGS/backup.tgz"
+    else
+        die "the backup of $ROOT is not a readable archive: $LOGS/backup.tgz"
+    fi
     backed=1
-    say "backup: $LOGS/backup.tgz"
 }
 
 # The page's cmdFor() run in node; the page code that needs a browser throws,
@@ -76,25 +82,39 @@ cmd_for() {
 # call, because "cat >f && sh f &" would put cat in the background too, reading
 # nothing.
 run_detached() {
-    tv "mkdir -p $WORK && cat >$WORK/$1.sh && sh -n $WORK/$1.sh" <"$LOGS/$1.sh" || die "could not send $1"
-    tv "nohup sh $WORK/$1.sh >$WORK/$1.log 2>&1 </dev/null &" || die "could not start $1"
+    tv "mkdir -p $WORK && rm -f $WORK/$1.log && cat >$WORK/$1.sh && sh -n $WORK/$1.sh" <"$LOGS/$1.sh" ||
+        die "could not send $1"
+    pid=$(tv "nohup sh $WORK/$1.sh >$WORK/$1.log 2>&1 </dev/null & echo \$!")
+    case $pid in
+        "" | *[!0-9]*) die "could not start $1" ;;
+    esac
+    running=$1
     end=$(($(date +%s) + ${OYG_TV_TIMEOUT:-900}))
-    until tv "grep -q '^@@EXIT' $WORK/$1.log" 2>/dev/null; do
+    while :; do
+        state=$(tv "kill -0 $pid 2>/dev/null; alive=\$?
+            if grep -q '^@@EXIT' $WORK/$1.log; then echo done
+            elif [ \$alive = 0 ]; then echo running
+            else echo gone; fi" 2>/dev/null)
+        case $state in
+            done) break ;;
+            gone) running=""; die "$1 stopped on the TV without finishing; its log there: $WORK/$1.log" ;;
+        esac
         [ "$(date +%s)" -lt "$end" ] || die "$1 still runs after ${OYG_TV_TIMEOUT:-900} s"
         sleep 5
     done
-    tv "cat $WORK/$1.log" >"$LOGS/$1.log"
+    running=""
+    tv "cat $WORK/$1.log" >"$LOGS/$1.log" || die "could not read the log of $1 from the TV"
 }
 
 report() {
     rc=$(sed -n 's/^@@EXIT //p' "$LOGS/$1.log")
     say "$1: exit $rc, $(grep -c ' ERR ' "$LOGS/$1.log") ERR, $(grep -c ' WARN ' "$LOGS/$1.log") WARN"
     grep -E ' ERR |\|FAIL\|' "$LOGS/$1.log" | sed 's/^/    /'
-    [ "$rc" = "0" ]
+    [ "$rc" = "0" ] || { say "    the TV keeps the run in $WORK"; return 1; }
 }
 
 button() {
-    cmd=$(cmd_for "$1") || die "no step or app button named $1 (sh tests/on-tv.sh --help)"
+    cmd=$(cmd_for "$1") || die "could not read the command of $1 from the app"
     [ "$1" = "check" ] || { guard && backup; }
     # The app's own way to find its folder. The subshell: Check again ends in exec.
     {
@@ -116,6 +136,7 @@ install_app() {
     sha=$(shasum -a 256 "$REPO/dist/$ipk" | awk '{ print $1 }')
     # The TV fetches the package from this computer, at the address it sees us on.
     me=$(tv 'echo ${SSH_CLIENT%% *}')
+    [ -n "$me" ] || die "the TV did not say which address it sees this computer on"
     case $me in
         *:*) host="[$me]" ;;
         *) host=$me ;;
@@ -191,9 +212,19 @@ reboot_tv() {
     ! grep -q ' ERR ' "$LOGS/boot.log"
 }
 
-command -v node >/dev/null 2>&1 || die "needs node, to read the app's commands"
-server=""
-trap '[ -z "$server" ] || kill "$server" 2>/dev/null' EXIT
+for step in "$@"; do
+    case $step in
+        install | status | reboot) ;;
+        *)
+            command -v node >/dev/null 2>&1 || die "needs node, to read the app's commands"
+            cmd_for "$step" >/dev/null || die "no step or app button named $step (sh tests/on-tv.sh --help)" ;;
+    esac
+done
+LOGS=${OYG_TV_LOGS:-$(mktemp -d "${TMPDIR:-/tmp}/oyg-on-tv.XXXXXX")}
+mkdir -p "$LOGS" || exit 1
+server="" running=""
+trap '[ -z "$server" ] || kill "$server" 2>/dev/null
+    [ -z "$running" ] || say "on-tv: $running goes on running on the TV; its log there: $WORK/$running.log" >&2' EXIT
 trap 'exit 130' HUP INT TERM
 tv true || die "cannot reach $TV over ssh"
 say "logs: $LOGS"
@@ -203,7 +234,7 @@ for step in "$@"; do
         status) status ;;
         reboot) reboot_tv ;;
         *) button "$step" ;;
-    esac || die "$step failed; the TV keeps its copy of the run in $WORK"
+    esac || die "$step failed; logs in $LOGS"
 done
 tv "rm -rf $WORK"
 say "done: $*"
